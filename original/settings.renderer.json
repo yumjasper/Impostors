@@ -1,0 +1,12 @@
+{
+  "pixelResolution": 1,
+  "bloom": {
+    "enabled": false,
+    "mode": "threshold",
+    "strength": 1,
+    "radius": 0,
+    "threshold": 0
+  },
+  "shadowMap": { "enabled": true, "type": "PCF" },
+  "toneMapping": "Neutral"
+}

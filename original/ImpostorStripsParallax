@@ -1,0 +1,207 @@
+/* @kvy:uniforms {"albedo":"texture","normalDepth":"texture","radius":"float","cutout":"float","blend":"float"} */
+// Octahedral impostor with 3-frame blending, an 8-row cutout (GTA-style) and depth parallax correction.
+// Same as ImpostorStrips, except where each frame is sampled:
+//  - the ray to each quad vertex comes from the camera position (dv), not the direction to the center (d3),
+//    so the frame lookup follows the perspective of the real camera;
+//  - the surface is not assumed to lie on the frame plane through the center: the baked depth
+//    (normalDepth.a, 0.5 = that plane) moves the sample along that ray to where the surface really is,
+//    so the 3 blended frames show the same point.
+// Atlas: 8x8 hemi-octahedral frames (baked in Blender, Z-up), frame (i,j) at uv cell (i/8, j/8), j=0 at the bottom.
+// Per frame: uint2 = (8 x minX, 8 x maxX), 4 bits each, step 1/32, maxX stored as q-17 (see PDF).
+// Here each uint is split into two 16-bit halves: [minLo, minHi, maxLo, maxHi] per frame.
+// Mesh: 8 strips x 4 verts; uv.x = side (0 left, 1 right; +2 = full-quad comparison mesh), uv.y = row*2 + top.
+// Blending (Shaderbits): the 3 grid frames around the view direction, weights from the grid triangle,
+// each frame sampled through a virtual projection of the camera-facing quad onto that frame's plane.
+// Strips: union over the 3 frames of (row bounds widened by roll) ∩ (silhouette circle chord).
+// Uniforms: albedo, normalDepth (texture, depth dilated into empty texels), radius, cutout (0..1),
+// blend (0 = nearest frame, 1 = 3-frame blend).
+const {
+	float, int, uint, vec2, vec3, vec4, uv, uniformArray,
+	cameraPosition, modelWorldMatrixInverse, modelNormalMatrix, cameraViewMatrix,
+	normalize, abs, max, min, clamp, round, floor, cross, dot, select, vertexStage, mix, step, dFdx, dFdy,
+} = TSL;
+
+const GRID = 8;
+const G1 = GRID - 1;
+const MARGIN = 1 / 32;
+const BOUNDS = uniformArray([40940,43383,29218,13960,40940,43383,29218,13960,40940,39304,29202,13944,40941,39064,33042,13944,40684,43145,33042,14216,40668,39048,33042,14216,40668,38792,28946,14215,40684,38792,28946,14199,40940,43384,29218,13960,36828,43383,33314,13944,40924,43383,29202,9864,40669,47256,33042,9848,40668,39048,33042,9864,39900,43144,24850,9864,40156,42888,28946,14199,40685,43144,28946,14199,40940,47496,29218,13944,36828,43384,29218,9848,35535,55943,34336,5224,35535,63896,33312,888,39647,63880,25888,1144,39630,63864,29728,1399,40173,55432,28947,10103,40685,43159,32787,14200,36845,47496,29218,18040,36829,47496,29218,18040,35295,64392,34320,1144,31231,64679,34560,376,35583,64903,30464,631,43743,64663,34080,1400,40413,55687,28963,9848,40669,47495,32786,18040,32749,47495,24866,18040,32220,51591,28962,22392,39903,64391,34080,1655,35055,64648,26112,376,35327,64647,34048,616,36319,64135,29744,1143,36061,55943,29474,13943,36317,47495,28690,18039,32748,51335,24850,22376,44764,51336,28962,22391,35295,64136,25904,1654,31199,63863,29744,1399,31471,64135,25632,1142,35551,64135,25904,1144,36317,51575,25635,18039,36317,51591,24595,18039,36589,51336,24850,22391,36589,51336,28963,22390,32493,55416,24867,22391,32493,55415,28963,22391,32493,51335,25378,18038,36333,55687,25123,18056,36317,51575,25379,18056,36317,51575,24595,22151,36589,51336,24851,26743,36589,51320,24867,26743,32493,51319,24867,26487,32493,51319,24851,22390,32493,51591,24594,26471,36333,51591,24595,26231,36317,51575,24595,22152,36317,51575,24595,22152], "float");
+// per frame: radius of the circle around the frame center that holds every opaque pixel (frame-uv units)
+const RADIUS = uniformArray([0.5039,0.5039,0.5039,0.5000,0.5039,0.5039,0.5039,0.5039,0.5039,0.4922,0.4844,0.4766,0.4805,0.4883,0.5000,0.5000,0.5000,0.4805,0.3945,0.3711,0.3398,0.3828,0.4883,0.5000,0.5000,0.4727,0.3750,0.3047,0.2852,0.3438,0.4805,0.5000,0.5000,0.4766,0.3555,0.2891,0.2930,0.3438,0.4844,0.5000,0.5000,0.4805,0.3789,0.3398,0.3438,0.3789,0.4883,0.5000,0.5000,0.4883,0.4844,0.4766,0.4766,0.4883,0.4961,0.5039,0.5039,0.5039,0.5039,0.5039,0.5000,0.5039,0.5039,0.5039], "float");
+
+const radius = float(uniforms.radius);
+const cutout = float(uniforms.cutout);
+const blendOn = float(uniforms.blend).greaterThan(0.5);
+const albedo = uniforms.albedo                     ;
+const normalDepth = uniforms.normalDepth                     ;
+const Y = vec3(0, 1, 0);
+
+// --- view direction in object space -> hemi-octahedral grid -------------------------------
+const d3 = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz);
+// three (Y-up) -> Blender (Z-up): bx = x, by = -z, bz = y; below the horizon clamps to it
+const db = vec3(d3.x, d3.z.negate(), max(d3.y, 0.0));
+const p = db.xy.div(abs(db.x).add(abs(db.y)).add(db.z));
+const grid = vec2(p.x.add(p.y), p.x.sub(p.y)).mul(0.5).add(0.5).mul(G1);
+
+// 3 frames of the grid triangle containing the view, and their weights
+const base = clamp(floor(grid), 0.0, float(G1 - 1));
+const f = clamp(grid.sub(base), 0.0, 1.0);
+const offB = select(f.x.greaterThan(f.y), vec2(1, 0), vec2(0, 1));
+const nearest = clamp(round(grid), 0.0, float(G1));
+const ijA = select(blendOn, base, nearest);
+const ijB = select(blendOn, base.add(offB), nearest);
+const ijC = select(blendOn, base.add(vec2(1, 1)), nearest);
+const w = select(
+	blendOn,
+	vec3(float(1).sub(max(f.x, f.y)), abs(f.x.sub(f.y)), min(f.x, f.y)),
+	vec3(1, 0, 0),
+);
+
+// frame direction (decode, Blender -> three) and the basis the frame was rendered with
+const frameDir = (ij                    )                     => {
+	const e = ij.div(G1).mul(2).sub(1);
+	const fp = vec2(e.x.add(e.y).mul(0.5), e.x.sub(e.y).mul(0.5));
+	const fb = normalize(vec3(fp.x, fp.y, float(1).sub(abs(fp.x)).sub(abs(fp.y))));
+	return vec3(fb.x, fb.z, fb.y.negate());
+};
+const fA = frameDir(ijA), fB = frameDir(ijB), fC = frameDir(ijC);
+const rA = normalize(cross(Y, fA)), rB = normalize(cross(Y, fB)), rC = normalize(cross(Y, fC));
+const uA = cross(fA, rA), uB = cross(fB, rB), uC = cross(fC, rC);
+
+// camera-facing quad basis (tiny x nudge keeps it defined straight from above)
+const rightC = normalize(cross(Y, d3.add(vec3(0.0001, 0, 0))));
+const upC = cross(d3, rightC);
+
+// --- strip bounds: union over the 3 frames --------------------------------------------------
+// uv.x >= 2 marks the full-quad comparison mesh (same 8 strips, never cut)
+const noCut = step(1.5, uv().x);
+const side = uv().x.sub(noCut.mul(2));
+const rowF = floor(uv().y.mul(0.5));
+const top = uv().y.sub(rowF.mul(2));
+const ys = rowF.add(top).div(8);
+
+// 4-bit value of row `row` from the packed uint at BOUNDS[base4], BOUNDS[base4 + 1]
+const unpackRow = (base4                   , row                     )                     => {
+	const lo = uint(BOUNDS.element(base4)                                  );
+	const hi = uint(BOUNDS.element(base4.add(1))                                  );
+	return lo.bitOr(hi.shiftLeft(uint(16))).shiftRight(uint(row).mul(uint(4))).bitAnd(uint(15));
+};
+// (xMin, xMax) of one row of one frame; an empty row gives (1, 0), the neutral element of the union
+const packedRow = (fi                   , row                     )                     => {
+	const qMin = unpackRow(fi, row);
+	const qMax = unpackRow(fi.add(2), row);
+	const empty = qMin.equal(uint(15)).and(qMax.equal(uint(0)));
+	return select(empty, vec2(1, 0), vec2(float(qMin).div(32), float(qMax).add(17).div(32)));
+};
+const unite = (a                    , b                    )                     => vec2(min(a.x, b.x), max(a.y, b.y));
+
+// Roll = rotation of a frame's image around the view axis relative to the camera quad, measured in the
+// camera plane (yaw between frames is not roll: the virtual projection only foreshortens it, which shrinks).
+// Two bounds that are both conservative, intersected:
+//  - rows: this row (plus its neighbours once there is any roll), widened by 0.5*sin(roll);
+//    dropped beyond ~14 deg, where content can come from further rows;
+//  - circle: chord of the circle that holds the frame's whole silhouette (RADIUS), valid for any roll.
+const rowLo = rowF.div(8).sub(0.5);
+const rowHi = rowF.add(1).div(8).sub(0.5);
+const rowDist = max(float(0), max(rowLo, rowHi.negate())); // center -> nearest point of the row band
+const rowBounds = (ij                    , rk                    )                     => {
+	const fid = int(ij.y).mul(GRID).add(int(ij.x));
+	const fi = fid.mul(4);
+	const rkC = normalize(rk.sub(d3.mul(dot(rk, d3))).add(rightC.mul(0.0001)));
+	const sinRoll = TSL.sqrt(max(float(1).sub(dot(rkC, rightC).mul(dot(rkC, rightC))), 0.0));
+	const own = packedRow(fi, rowF);
+	const near = unite(own, unite(packedRow(fi, max(rowF.sub(1), 0.0)), packedRow(fi, min(rowF.add(1), 7.0))));
+	const rowsSet = select(sinRoll.greaterThan(0.01), near, own);
+	const grow = sinRoll.mul(0.5);
+	const rowsWide = select(rowsSet.x.greaterThan(rowsSet.y), rowsSet, vec2(rowsSet.x.sub(grow), rowsSet.y.add(grow)));
+	const rows = select(sinRoll.greaterThan(0.24), vec2(0, 1), rowsWide);
+	const R = float(RADIUS.element(fid)                                  );
+	const half = TSL.sqrt(max(R.mul(R).sub(rowDist.mul(rowDist)), 0.0));
+	const circle = select(R.greaterThan(rowDist), vec2(float(0.5).sub(half), float(0.5).add(half)), vec2(1, 0));
+	return vec2(max(rows.x, circle.x), min(rows.y, circle.y));
+};
+const bA = rowBounds(ijA, rA), bB = rowBounds(ijB, rB), bC = rowBounds(ijC, rC);
+const uMin = min(bA.x, min(bB.x, bC.x)).sub(MARGIN);
+const uMax = max(bA.y, max(bB.y, bC.y)).add(MARGIN);
+const rowEmpty = uMin.greaterThan(uMax);
+const xCut = select(rowEmpty, float(0.5), clamp(mix(uMin, uMax, side), 0.0, 1.0));
+const xs = mix(side, xCut, cutout.mul(float(1).sub(noCut)));
+
+const P = rightC.mul(xs.mul(2).sub(1).mul(radius)).add(upC.mul(ys.mul(2).sub(1).mul(radius)));
+// The quad point per fragment: P is linear over each triangle, so its varying is exact.
+const Pf = vertexStage(P);
+// From that point toward the camera (object space), per fragment. uv0 and the parallax offset depend on it
+// non-linearly; computed per vertex and interpolated, they would not meet at the borders between strips of
+// different widths (a step across the trunk).
+const dv = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz.sub(Pf));
+
+// --- virtual frame projection: where P lands in each frame's image ----------------------------
+const frameUV = (fk                    , rk                    , uk                    )                     => {
+	const t = dot(Pf, fk).div(max(dot(dv, fk), 0.05));
+	const Pk = Pf.sub(dv.mul(t));
+	return vec2(dot(Pk, rk), dot(Pk, uk)).div(radius.mul(2)).add(0.5);
+};
+const cellA = vertexStage(ijA), cellB = vertexStage(ijB), cellC = vertexStage(ijC);
+const wv = vertexStage(w);
+// Fragment-side frame bases come from the cell varyings, not from ijA/ijB/ijC: rebuilt in the fragment
+// stage, the nearest-frame branch (blend = 0) evaluated to cell (0, 0) there, so every frame was projected
+// with the wrong plane while the texture came from the right cell.
+const fAf = frameDir(cellA), fBf = frameDir(cellB), fCf = frameDir(cellC);
+const rAf = normalize(cross(Y, fAf)), rBf = normalize(cross(Y, fBf)), rCf = normalize(cross(Y, fCf));
+const uAf = cross(fAf, rAf), uBf = cross(fBf, rBf), uCf = cross(fCf, rCf);
+const uvA = frameUV(fAf, rAf, uAf);
+const uvB = frameUV(fBf, rBf, uBf);
+const uvC = frameUV(fCf, rCf, uCf);
+
+// --- depth parallax --------------------------------------------------------------------------
+// A surface point at height h above frame k's plane (along fk) is hit by the view ray at
+//   uv = uv0 + off_k * h / (2R),  off_k = (dv.rk, dv.uk) / (dv.fk)
+// and the bake stores depth = 0.5 - h / (2R) (camera at 2R, ortho range 2R), so h / (2R) = 0.5 - depth.
+// One step: depth is read at uv0 (the flat-plane guess), then the frame is sampled at the shifted uv.
+// Empty texels hold the depth of the nearest surface (dilated in the bake), so the shift stays smooth there.
+const parallaxOffset = (fk                    , rk                    , uk                    )                     =>
+	vec2(dot(dv, rk), dot(dv, uk)).div(max(dot(dv, fk), 0.05));
+const pxA = parallaxOffset(fAf, rAf, uAf);
+const pxB = parallaxOffset(fBf, rBf, uBf);
+const pxC = parallaxOffset(fCf, rCf, uCf);
+
+// --- fragment: sample 3 frames, blend ------------------------------------------------------
+const inside = (q                    )                      =>
+	step(0.0, q.x).mul(step(q.x, 1.0)).mul(step(0.0, q.y)).mul(step(q.y, 1.0));
+const atlas = (cell                    , q                    )                     =>
+	cell.add(clamp(q, 0.002, 0.998)).div(GRID);
+
+// Mip level from the unshifted uv: the shift jumps at depth edges and would pick a blurry mip there.
+const gxA = dFdx(uvA).div(GRID), gyA = dFdy(uvA).div(GRID);
+const gxB = dFdx(uvB).div(GRID), gyB = dFdy(uvB).div(GRID);
+const gxC = dFdx(uvC).div(GRID), gyC = dFdy(uvC).div(GRID);
+
+const shifted = (cell                    , q0                    , off                    , gx                    , gy                    )                     => {
+	const depth = normalDepth.sample(atlas(cell, q0)).grad(gx, gy).a;
+	return q0.add(off.mul(float(0.5).sub(depth)));
+};
+const qA = shifted(cellA, uvA, pxA, gxA, gyA);
+const qB = shifted(cellB, uvB, pxB, gxB, gyB);
+const qC = shifted(cellC, uvC, pxC, gxC, gyC);
+
+const cA = albedo.sample(atlas(cellA, qA)).grad(gxA, gyA);
+const cB = albedo.sample(atlas(cellB, qB)).grad(gxB, gyB);
+const cC = albedo.sample(atlas(cellC, qC)).grad(gxC, gyC);
+const aA = cA.a.mul(inside(qA)).mul(wv.x);
+const aB = cB.a.mul(inside(qB)).mul(wv.y);
+const aC = cC.a.mul(inside(qC)).mul(wv.z);
+const alpha = aA.add(aB).add(aC);
+const inv = float(1).div(max(alpha, 0.0001));
+const rgb = cA.rgb.mul(aA).add(cB.rgb.mul(aB)).add(cC.rgb.mul(aC)).mul(inv);
+
+const nA = normalDepth.sample(atlas(cellA, qA)).grad(gxA, gyA).rgb.mul(2).sub(1);
+const nB = normalDepth.sample(atlas(cellB, qB)).grad(gxB, gyB).rgb.mul(2).sub(1);
+const nC = normalDepth.sample(atlas(cellC, qC)).grad(gxC, gyC).rgb.mul(2).sub(1);
+const nObj = normalize(nA.mul(aA).add(nB.mul(aB)).add(nC.mul(aC)).add(vec3(0, 0.0001, 0)));
+const nView = normalize(cameraViewMatrix.mul(vec4(modelNormalMatrix.mul(nObj), 0)).xyz);
+
+output = {
+	positionNode: P,
+	colorNode: vec4(rgb, alpha),
+	normalNode: nView,
+};
+//# kvy-ts-source=Ly8gT2N0YWhlZHJhbCBpbXBvc3RvciB3aXRoIDMtZnJhbWUgYmxlbmRpbmcsIGFuIDgtcm93IGN1dG91dCAoR1RBLXN0eWxlKSBhbmQgZGVwdGggcGFyYWxsYXggY29ycmVjdGlvbi4KLy8gU2FtZSBhcyBJbXBvc3RvclN0cmlwcywgZXhjZXB0IHdoZXJlIGVhY2ggZnJhbWUgaXMgc2FtcGxlZDoKLy8gIC0gdGhlIHJheSB0byBlYWNoIHF1YWQgdmVydGV4IGNvbWVzIGZyb20gdGhlIGNhbWVyYSBwb3NpdGlvbiAoZHYpLCBub3QgdGhlIGRpcmVjdGlvbiB0byB0aGUgY2VudGVyIChkMyksCi8vICAgIHNvIHRoZSBmcmFtZSBsb29rdXAgZm9sbG93cyB0aGUgcGVyc3BlY3RpdmUgb2YgdGhlIHJlYWwgY2FtZXJhOwovLyAgLSB0aGUgc3VyZmFjZSBpcyBub3QgYXNzdW1lZCB0byBsaWUgb24gdGhlIGZyYW1lIHBsYW5lIHRocm91Z2ggdGhlIGNlbnRlcjogdGhlIGJha2VkIGRlcHRoCi8vICAgIChub3JtYWxEZXB0aC5hLCAwLjUgPSB0aGF0IHBsYW5lKSBtb3ZlcyB0aGUgc2FtcGxlIGFsb25nIHRoYXQgcmF5IHRvIHdoZXJlIHRoZSBzdXJmYWNlIHJlYWxseSBpcywKLy8gICAgc28gdGhlIDMgYmxlbmRlZCBmcmFtZXMgc2hvdyB0aGUgc2FtZSBwb2ludC4KLy8gQXRsYXM6IDh4OCBoZW1pLW9jdGFoZWRyYWwgZnJhbWVzIChiYWtlZCBpbiBCbGVuZGVyLCBaLXVwKSwgZnJhbWUgKGksaikgYXQgdXYgY2VsbCAoaS84LCBqLzgpLCBqPTAgYXQgdGhlIGJvdHRvbS4KLy8gUGVyIGZyYW1lOiB1aW50MiA9ICg4IHggbWluWCwgOCB4IG1heFgpLCA0IGJpdHMgZWFjaCwgc3RlcCAxLzMyLCBtYXhYIHN0b3JlZCBhcyBxLTE3IChzZWUgUERGKS4KLy8gSGVyZSBlYWNoIHVpbnQgaXMgc3BsaXQgaW50byB0d28gMTYtYml0IGhhbHZlczogW21pbkxvLCBtaW5IaSwgbWF4TG8sIG1heEhpXSBwZXIgZnJhbWUuCi8vIE1lc2g6IDggc3RyaXBzIHggNCB2ZXJ0czsgdXYueCA9IHNpZGUgKDAgbGVmdCwgMSByaWdodDsgKzIgPSBmdWxsLXF1YWQgY29tcGFyaXNvbiBtZXNoKSwgdXYueSA9IHJvdyoyICsgdG9wLgovLyBCbGVuZGluZyAoU2hhZGVyYml0cyk6IHRoZSAzIGdyaWQgZnJhbWVzIGFyb3VuZCB0aGUgdmlldyBkaXJlY3Rpb24sIHdlaWdodHMgZnJvbSB0aGUgZ3JpZCB0cmlhbmdsZSwKLy8gZWFjaCBmcmFtZSBzYW1wbGVkIHRocm91Z2ggYSB2aXJ0dWFsIHByb2plY3Rpb24gb2YgdGhlIGNhbWVyYS1mYWNpbmcgcXVhZCBvbnRvIHRoYXQgZnJhbWUncyBwbGFuZS4KLy8gU3RyaXBzOiB1bmlvbiBvdmVyIHRoZSAzIGZyYW1lcyBvZiAocm93IGJvdW5kcyB3aWRlbmVkIGJ5IHJvbGwpIOKIqSAoc2lsaG91ZXR0ZSBjaXJjbGUgY2hvcmQpLgovLyBVbmlmb3JtczogYWxiZWRvLCBub3JtYWxEZXB0aCAodGV4dHVyZSwgZGVwdGggZGlsYXRlZCBpbnRvIGVtcHR5IHRleGVscyksIHJhZGl1cywgY3V0b3V0ICgwLi4xKSwKLy8gYmxlbmQgKDAgPSBuZWFyZXN0IGZyYW1lLCAxID0gMy1mcmFtZSBibGVuZCkuCmNvbnN0IHsKCWZsb2F0LCBpbnQsIHVpbnQsIHZlYzIsIHZlYzMsIHZlYzQsIHV2LCB1bmlmb3JtQXJyYXksCgljYW1lcmFQb3NpdGlvbiwgbW9kZWxXb3JsZE1hdHJpeEludmVyc2UsIG1vZGVsTm9ybWFsTWF0cml4LCBjYW1lcmFWaWV3TWF0cml4LAoJbm9ybWFsaXplLCBhYnMsIG1heCwgbWluLCBjbGFtcCwgcm91bmQsIGZsb29yLCBjcm9zcywgZG90LCBzZWxlY3QsIHZlcnRleFN0YWdlLCBtaXgsIHN0ZXAsIGRGZHgsIGRGZHksCn0gPSBUU0w7Cgpjb25zdCBHUklEID0gODsKY29uc3QgRzEgPSBHUklEIC0gMTsKY29uc3QgTUFSR0lOID0gMSAvIDMyOwpjb25zdCBCT1VORFMgPSB1bmlmb3JtQXJyYXkoWzQwOTQwLDQzMzgzLDI5MjE4LDEzOTYwLDQwOTQwLDQzMzgzLDI5MjE4LDEzOTYwLDQwOTQwLDM5MzA0LDI5MjAyLDEzOTQ0LDQwOTQxLDM5MDY0LDMzMDQyLDEzOTQ0LDQwNjg0LDQzMTQ1LDMzMDQyLDE0MjE2LDQwNjY4LDM5MDQ4LDMzMDQyLDE0MjE2LDQwNjY4LDM4NzkyLDI4OTQ2LDE0MjE1LDQwNjg0LDM4NzkyLDI4OTQ2LDE0MTk5LDQwOTQwLDQzMzg0LDI5MjE4LDEzOTYwLDM2ODI4LDQzMzgzLDMzMzE0LDEzOTQ0LDQwOTI0LDQzMzgzLDI5MjAyLDk4NjQsNDA2NjksNDcyNTYsMzMwNDIsOTg0OCw0MDY2OCwzOTA0OCwzMzA0Miw5ODY0LDM5OTAwLDQzMTQ0LDI0ODUwLDk4NjQsNDAxNTYsNDI4ODgsMjg5NDYsMTQxOTksNDA2ODUsNDMxNDQsMjg5NDYsMTQxOTksNDA5NDAsNDc0OTYsMjkyMTgsMTM5NDQsMzY4MjgsNDMzODQsMjkyMTgsOTg0OCwzNTUzNSw1NTk0MywzNDMzNiw1MjI0LDM1NTM1LDYzODk2LDMzMzEyLDg4OCwzOTY0Nyw2Mzg4MCwyNTg4OCwxMTQ0LDM5NjMwLDYzODY0LDI5NzI4LDEzOTksNDAxNzMsNTU0MzIsMjg5NDcsMTAxMDMsNDA2ODUsNDMxNTksMzI3ODcsMTQyMDAsMzY4NDUsNDc0OTYsMjkyMTgsMTgwNDAsMzY4MjksNDc0OTYsMjkyMTgsMTgwNDAsMzUyOTUsNjQzOTIsMzQzMjAsMTE0NCwzMTIzMSw2NDY3OSwzNDU2MCwzNzYsMzU1ODMsNjQ5MDMsMzA0NjQsNjMxLDQzNzQzLDY0NjYzLDM0MDgwLDE0MDAsNDA0MTMsNTU2ODcsMjg5NjMsOTg0OCw0MDY2OSw0NzQ5NSwzMjc4NiwxODA0MCwzMjc0OSw0NzQ5NSwyNDg2NiwxODA0MCwzMjIyMCw1MTU5MSwyODk2MiwyMjM5MiwzOTkwMyw2NDM5MSwzNDA4MCwxNjU1LDM1MDU1LDY0NjQ4LDI2MTEyLDM3NiwzNTMyNyw2NDY0NywzNDA0OCw2MTYsMzYzMTksNjQxMzUsMjk3NDQsMTE0MywzNjA2MSw1NTk0MywyOTQ3NCwxMzk0MywzNjMxNyw0NzQ5NSwyODY5MCwxODAzOSwzMjc0OCw1MTMzNSwyNDg1MCwyMjM3Niw0NDc2NCw1MTMzNiwyODk2MiwyMjM5MSwzNTI5NSw2NDEzNiwyNTkwNCwxNjU0LDMxMTk5LDYzODYzLDI5NzQ0LDEzOTksMzE0NzEsNjQxMzUsMjU2MzIsMTE0MiwzNTU1MSw2NDEzNSwyNTkwNCwxMTQ0LDM2MzE3LDUxNTc1LDI1NjM1LDE4MDM5LDM2MzE3LDUxNTkxLDI0NTk1LDE4MDM5LDM2NTg5LDUxMzM2LDI0ODUwLDIyMzkxLDM2NTg5LDUxMzM2LDI4OTYzLDIyMzkwLDMyNDkzLDU1NDE2LDI0ODY3LDIyMzkxLDMyNDkzLDU1NDE1LDI4OTYzLDIyMzkxLDMyNDkzLDUxMzM1LDI1Mzc4LDE4MDM4LDM2MzMzLDU1Njg3LDI1MTIzLDE4MDU2LDM2MzE3LDUxNTc1LDI1Mzc5LDE4MDU2LDM2MzE3LDUxNTc1LDI0NTk1LDIyMTUxLDM2NTg5LDUxMzM2LDI0ODUxLDI2NzQzLDM2NTg5LDUxMzIwLDI0ODY3LDI2NzQzLDMyNDkzLDUxMzE5LDI0ODY3LDI2NDg3LDMyNDkzLDUxMzE5LDI0ODUxLDIyMzkwLDMyNDkzLDUxNTkxLDI0NTk0LDI2NDcxLDM2MzMzLDUxNTkxLDI0NTk1LDI2MjMxLDM2MzE3LDUxNTc1LDI0NTk1LDIyMTUyLDM2MzE3LDUxNTc1LDI0NTk1LDIyMTUyXSwgImZsb2F0Iik7Ci8vIHBlciBmcmFtZTogcmFkaXVzIG9mIHRoZSBjaXJjbGUgYXJvdW5kIHRoZSBmcmFtZSBjZW50ZXIgdGhhdCBob2xkcyBldmVyeSBvcGFxdWUgcGl4ZWwgKGZyYW1lLXV2IHVuaXRzKQpjb25zdCBSQURJVVMgPSB1bmlmb3JtQXJyYXkoWzAuNTAzOSwwLjUwMzksMC41MDM5LDAuNTAwMCwwLjUwMzksMC41MDM5LDAuNTAzOSwwLjUwMzksMC41MDM5LDAuNDkyMiwwLjQ4NDQsMC40NzY2LDAuNDgwNSwwLjQ4ODMsMC41MDAwLDAuNTAwMCwwLjUwMDAsMC40ODA1LDAuMzk0NSwwLjM3MTEsMC4zMzk4LDAuMzgyOCwwLjQ4ODMsMC41MDAwLDAuNTAwMCwwLjQ3MjcsMC4zNzUwLDAuMzA0NywwLjI4NTIsMC4zNDM4LDAuNDgwNSwwLjUwMDAsMC41MDAwLDAuNDc2NiwwLjM1NTUsMC4yODkxLDAuMjkzMCwwLjM0MzgsMC40ODQ0LDAuNTAwMCwwLjUwMDAsMC40ODA1LDAuMzc4OSwwLjMzOTgsMC4zNDM4LDAuMzc4OSwwLjQ4ODMsMC41MDAwLDAuNTAwMCwwLjQ4ODMsMC40ODQ0LDAuNDc2NiwwLjQ3NjYsMC40ODgzLDAuNDk2MSwwLjUwMzksMC41MDM5LDAuNTAzOSwwLjUwMzksMC41MDM5LDAuNTAwMCwwLjUwMzksMC41MDM5LDAuNTAzOV0sICJmbG9hdCIpOwoKY29uc3QgcmFkaXVzID0gZmxvYXQodW5pZm9ybXMucmFkaXVzKTsKY29uc3QgY3V0b3V0ID0gZmxvYXQodW5pZm9ybXMuY3V0b3V0KTsKY29uc3QgYmxlbmRPbiA9IGZsb2F0KHVuaWZvcm1zLmJsZW5kKS5ncmVhdGVyVGhhbigwLjUpOwpjb25zdCBhbGJlZG8gPSB1bmlmb3Jtcy5hbGJlZG8gYXMgVEhSRUUuVGV4dHVyZU5vZGU7CmNvbnN0IG5vcm1hbERlcHRoID0gdW5pZm9ybXMubm9ybWFsRGVwdGggYXMgVEhSRUUuVGV4dHVyZU5vZGU7CmNvbnN0IFkgPSB2ZWMzKDAsIDEsIDApOwoKLy8gLS0tIHZpZXcgZGlyZWN0aW9uIGluIG9iamVjdCBzcGFjZSAtPiBoZW1pLW9jdGFoZWRyYWwgZ3JpZCAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tCmNvbnN0IGQzID0gbm9ybWFsaXplKG1vZGVsV29ybGRNYXRyaXhJbnZlcnNlLm11bCh2ZWM0KGNhbWVyYVBvc2l0aW9uLCAxKSkueHl6KTsKLy8gdGhyZWUgKFktdXApIC0+IEJsZW5kZXIgKFotdXApOiBieCA9IHgsIGJ5ID0gLXosIGJ6ID0geTsgYmVsb3cgdGhlIGhvcml6b24gY2xhbXBzIHRvIGl0CmNvbnN0IGRiID0gdmVjMyhkMy54LCBkMy56Lm5lZ2F0ZSgpLCBtYXgoZDMueSwgMC4wKSk7CmNvbnN0IHAgPSBkYi54eS5kaXYoYWJzKGRiLngpLmFkZChhYnMoZGIueSkpLmFkZChkYi56KSk7CmNvbnN0IGdyaWQgPSB2ZWMyKHAueC5hZGQocC55KSwgcC54LnN1YihwLnkpKS5tdWwoMC41KS5hZGQoMC41KS5tdWwoRzEpOwoKLy8gMyBmcmFtZXMgb2YgdGhlIGdyaWQgdHJpYW5nbGUgY29udGFpbmluZyB0aGUgdmlldywgYW5kIHRoZWlyIHdlaWdodHMKY29uc3QgYmFzZSA9IGNsYW1wKGZsb29yKGdyaWQpLCAwLjAsIGZsb2F0KEcxIC0gMSkpOwpjb25zdCBmID0gY2xhbXAoZ3JpZC5zdWIoYmFzZSksIDAuMCwgMS4wKTsKY29uc3Qgb2ZmQiA9IHNlbGVjdChmLnguZ3JlYXRlclRoYW4oZi55KSwgdmVjMigxLCAwKSwgdmVjMigwLCAxKSk7CmNvbnN0IG5lYXJlc3QgPSBjbGFtcChyb3VuZChncmlkKSwgMC4wLCBmbG9hdChHMSkpOwpjb25zdCBpakEgPSBzZWxlY3QoYmxlbmRPbiwgYmFzZSwgbmVhcmVzdCk7CmNvbnN0IGlqQiA9IHNlbGVjdChibGVuZE9uLCBiYXNlLmFkZChvZmZCKSwgbmVhcmVzdCk7CmNvbnN0IGlqQyA9IHNlbGVjdChibGVuZE9uLCBiYXNlLmFkZCh2ZWMyKDEsIDEpKSwgbmVhcmVzdCk7CmNvbnN0IHcgPSBzZWxlY3QoCglibGVuZE9uLAoJdmVjMyhmbG9hdCgxKS5zdWIobWF4KGYueCwgZi55KSksIGFicyhmLnguc3ViKGYueSkpLCBtaW4oZi54LCBmLnkpKSwKCXZlYzMoMSwgMCwgMCksCik7CgovLyBmcmFtZSBkaXJlY3Rpb24gKGRlY29kZSwgQmxlbmRlciAtPiB0aHJlZSkgYW5kIHRoZSBiYXNpcyB0aGUgZnJhbWUgd2FzIHJlbmRlcmVkIHdpdGgKY29uc3QgZnJhbWVEaXIgPSAoaWo6IFRIUkVFLk5vZGU8InZlYzIiPik6IFRIUkVFLk5vZGU8InZlYzMiPiA9PiB7Cgljb25zdCBlID0gaWouZGl2KEcxKS5tdWwoMikuc3ViKDEpOwoJY29uc3QgZnAgPSB2ZWMyKGUueC5hZGQoZS55KS5tdWwoMC41KSwgZS54LnN1YihlLnkpLm11bCgwLjUpKTsKCWNvbnN0IGZiID0gbm9ybWFsaXplKHZlYzMoZnAueCwgZnAueSwgZmxvYXQoMSkuc3ViKGFicyhmcC54KSkuc3ViKGFicyhmcC55KSkpKTsKCXJldHVybiB2ZWMzKGZiLngsIGZiLnosIGZiLnkubmVnYXRlKCkpOwp9Owpjb25zdCBmQSA9IGZyYW1lRGlyKGlqQSksIGZCID0gZnJhbWVEaXIoaWpCKSwgZkMgPSBmcmFtZURpcihpakMpOwpjb25zdCByQSA9IG5vcm1hbGl6ZShjcm9zcyhZLCBmQSkpLCByQiA9IG5vcm1hbGl6ZShjcm9zcyhZLCBmQikpLCByQyA9IG5vcm1hbGl6ZShjcm9zcyhZLCBmQykpOwpjb25zdCB1QSA9IGNyb3NzKGZBLCByQSksIHVCID0gY3Jvc3MoZkIsIHJCKSwgdUMgPSBjcm9zcyhmQywgckMpOwoKLy8gY2FtZXJhLWZhY2luZyBxdWFkIGJhc2lzICh0aW55IHggbnVkZ2Uga2VlcHMgaXQgZGVmaW5lZCBzdHJhaWdodCBmcm9tIGFib3ZlKQpjb25zdCByaWdodEMgPSBub3JtYWxpemUoY3Jvc3MoWSwgZDMuYWRkKHZlYzMoMC4wMDAxLCAwLCAwKSkpKTsKY29uc3QgdXBDID0gY3Jvc3MoZDMsIHJpZ2h0Qyk7CgovLyAtLS0gc3RyaXAgYm91bmRzOiB1bmlvbiBvdmVyIHRoZSAzIGZyYW1lcyAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQovLyB1di54ID49IDIgbWFya3MgdGhlIGZ1bGwtcXVhZCBjb21wYXJpc29uIG1lc2ggKHNhbWUgOCBzdHJpcHMsIG5ldmVyIGN1dCkKY29uc3Qgbm9DdXQgPSBzdGVwKDEuNSwgdXYoKS54KTsKY29uc3Qgc2lkZSA9IHV2KCkueC5zdWIobm9DdXQubXVsKDIpKTsKY29uc3Qgcm93RiA9IGZsb29yKHV2KCkueS5tdWwoMC41KSk7CmNvbnN0IHRvcCA9IHV2KCkueS5zdWIocm93Ri5tdWwoMikpOwpjb25zdCB5cyA9IHJvd0YuYWRkKHRvcCkuZGl2KDgpOwoKLy8gNC1iaXQgdmFsdWUgb2Ygcm93IGByb3dgIGZyb20gdGhlIHBhY2tlZCB1aW50IGF0IEJPVU5EU1tiYXNlNF0sIEJPVU5EU1tiYXNlNCArIDFdCmNvbnN0IHVucGFja1JvdyA9IChiYXNlNDogVEhSRUUuTm9kZTwiaW50Ij4sIHJvdzogVEhSRUUuTm9kZTwiZmxvYXQiPik6IFRIUkVFLk5vZGU8InVpbnQiPiA9PiB7Cgljb25zdCBsbyA9IHVpbnQoQk9VTkRTLmVsZW1lbnQoYmFzZTQpIGFzIHVua25vd24gYXMgVEhSRUUuTm9kZTwiZmxvYXQiPik7Cgljb25zdCBoaSA9IHVpbnQoQk9VTkRTLmVsZW1lbnQoYmFzZTQuYWRkKDEpKSBhcyB1bmtub3duIGFzIFRIUkVFLk5vZGU8ImZsb2F0Ij4pOwoJcmV0dXJuIGxvLmJpdE9yKGhpLnNoaWZ0TGVmdCh1aW50KDE2KSkpLnNoaWZ0UmlnaHQodWludChyb3cpLm11bCh1aW50KDQpKSkuYml0QW5kKHVpbnQoMTUpKTsKfTsKLy8gKHhNaW4sIHhNYXgpIG9mIG9uZSByb3cgb2Ygb25lIGZyYW1lOyBhbiBlbXB0eSByb3cgZ2l2ZXMgKDEsIDApLCB0aGUgbmV1dHJhbCBlbGVtZW50IG9mIHRoZSB1bmlvbgpjb25zdCBwYWNrZWRSb3cgPSAoZmk6IFRIUkVFLk5vZGU8ImludCI+LCByb3c6IFRIUkVFLk5vZGU8ImZsb2F0Ij4pOiBUSFJFRS5Ob2RlPCJ2ZWMyIj4gPT4gewoJY29uc3QgcU1pbiA9IHVucGFja1JvdyhmaSwgcm93KTsKCWNvbnN0IHFNYXggPSB1bnBhY2tSb3coZmkuYWRkKDIpLCByb3cpOwoJY29uc3QgZW1wdHkgPSBxTWluLmVxdWFsKHVpbnQoMTUpKS5hbmQocU1heC5lcXVhbCh1aW50KDApKSk7CglyZXR1cm4gc2VsZWN0KGVtcHR5LCB2ZWMyKDEsIDApLCB2ZWMyKGZsb2F0KHFNaW4pLmRpdigzMiksIGZsb2F0KHFNYXgpLmFkZCgxNykuZGl2KDMyKSkpOwp9Owpjb25zdCB1bml0ZSA9IChhOiBUSFJFRS5Ob2RlPCJ2ZWMyIj4sIGI6IFRIUkVFLk5vZGU8InZlYzIiPik6IFRIUkVFLk5vZGU8InZlYzIiPiA9PiB2ZWMyKG1pbihhLngsIGIueCksIG1heChhLnksIGIueSkpOwoKLy8gUm9sbCA9IHJvdGF0aW9uIG9mIGEgZnJhbWUncyBpbWFnZSBhcm91bmQgdGhlIHZpZXcgYXhpcyByZWxhdGl2ZSB0byB0aGUgY2FtZXJhIHF1YWQsIG1lYXN1cmVkIGluIHRoZQovLyBjYW1lcmEgcGxhbmUgKHlhdyBiZXR3ZWVuIGZyYW1lcyBpcyBub3Qgcm9sbDogdGhlIHZpcnR1YWwgcHJvamVjdGlvbiBvbmx5IGZvcmVzaG9ydGVucyBpdCwgd2hpY2ggc2hyaW5rcykuCi8vIFR3byBib3VuZHMgdGhhdCBhcmUgYm90aCBjb25zZXJ2YXRpdmUsIGludGVyc2VjdGVkOgovLyAgLSByb3dzOiB0aGlzIHJvdyAocGx1cyBpdHMgbmVpZ2hib3VycyBvbmNlIHRoZXJlIGlzIGFueSByb2xsKSwgd2lkZW5lZCBieSAwLjUqc2luKHJvbGwpOwovLyAgICBkcm9wcGVkIGJleW9uZCB+MTQgZGVnLCB3aGVyZSBjb250ZW50IGNhbiBjb21lIGZyb20gZnVydGhlciByb3dzOwovLyAgLSBjaXJjbGU6IGNob3JkIG9mIHRoZSBjaXJjbGUgdGhhdCBob2xkcyB0aGUgZnJhbWUncyB3aG9sZSBzaWxob3VldHRlIChSQURJVVMpLCB2YWxpZCBmb3IgYW55IHJvbGwuCmNvbnN0IHJvd0xvID0gcm93Ri5kaXYoOCkuc3ViKDAuNSk7CmNvbnN0IHJvd0hpID0gcm93Ri5hZGQoMSkuZGl2KDgpLnN1YigwLjUpOwpjb25zdCByb3dEaXN0ID0gbWF4KGZsb2F0KDApLCBtYXgocm93TG8sIHJvd0hpLm5lZ2F0ZSgpKSk7IC8vIGNlbnRlciAtPiBuZWFyZXN0IHBvaW50IG9mIHRoZSByb3cgYmFuZApjb25zdCByb3dCb3VuZHMgPSAoaWo6IFRIUkVFLk5vZGU8InZlYzIiPiwgcms6IFRIUkVFLk5vZGU8InZlYzMiPik6IFRIUkVFLk5vZGU8InZlYzIiPiA9PiB7Cgljb25zdCBmaWQgPSBpbnQoaWoueSkubXVsKEdSSUQpLmFkZChpbnQoaWoueCkpOwoJY29uc3QgZmkgPSBmaWQubXVsKDQpOwoJY29uc3QgcmtDID0gbm9ybWFsaXplKHJrLnN1YihkMy5tdWwoZG90KHJrLCBkMykpKS5hZGQocmlnaHRDLm11bCgwLjAwMDEpKSk7Cgljb25zdCBzaW5Sb2xsID0gVFNMLnNxcnQobWF4KGZsb2F0KDEpLnN1Yihkb3QocmtDLCByaWdodEMpLm11bChkb3QocmtDLCByaWdodEMpKSksIDAuMCkpOwoJY29uc3Qgb3duID0gcGFja2VkUm93KGZpLCByb3dGKTsKCWNvbnN0IG5lYXIgPSB1bml0ZShvd24sIHVuaXRlKHBhY2tlZFJvdyhmaSwgbWF4KHJvd0Yuc3ViKDEpLCAwLjApKSwgcGFja2VkUm93KGZpLCBtaW4ocm93Ri5hZGQoMSksIDcuMCkpKSk7Cgljb25zdCByb3dzU2V0ID0gc2VsZWN0KHNpblJvbGwuZ3JlYXRlclRoYW4oMC4wMSksIG5lYXIsIG93bik7Cgljb25zdCBncm93ID0gc2luUm9sbC5tdWwoMC41KTsKCWNvbnN0IHJvd3NXaWRlID0gc2VsZWN0KHJvd3NTZXQueC5ncmVhdGVyVGhhbihyb3dzU2V0LnkpLCByb3dzU2V0LCB2ZWMyKHJvd3NTZXQueC5zdWIoZ3JvdyksIHJvd3NTZXQueS5hZGQoZ3JvdykpKTsKCWNvbnN0IHJvd3MgPSBzZWxlY3Qoc2luUm9sbC5ncmVhdGVyVGhhbigwLjI0KSwgdmVjMigwLCAxKSwgcm93c1dpZGUpOwoJY29uc3QgUiA9IGZsb2F0KFJBRElVUy5lbGVtZW50KGZpZCkgYXMgdW5rbm93biBhcyBUSFJFRS5Ob2RlPCJmbG9hdCI+KTsKCWNvbnN0IGhhbGYgPSBUU0wuc3FydChtYXgoUi5tdWwoUikuc3ViKHJvd0Rpc3QubXVsKHJvd0Rpc3QpKSwgMC4wKSk7Cgljb25zdCBjaXJjbGUgPSBzZWxlY3QoUi5ncmVhdGVyVGhhbihyb3dEaXN0KSwgdmVjMihmbG9hdCgwLjUpLnN1YihoYWxmKSwgZmxvYXQoMC41KS5hZGQoaGFsZikpLCB2ZWMyKDEsIDApKTsKCXJldHVybiB2ZWMyKG1heChyb3dzLngsIGNpcmNsZS54KSwgbWluKHJvd3MueSwgY2lyY2xlLnkpKTsKfTsKY29uc3QgYkEgPSByb3dCb3VuZHMoaWpBLCByQSksIGJCID0gcm93Qm91bmRzKGlqQiwgckIpLCBiQyA9IHJvd0JvdW5kcyhpakMsIHJDKTsKY29uc3QgdU1pbiA9IG1pbihiQS54LCBtaW4oYkIueCwgYkMueCkpLnN1YihNQVJHSU4pOwpjb25zdCB1TWF4ID0gbWF4KGJBLnksIG1heChiQi55LCBiQy55KSkuYWRkKE1BUkdJTik7CmNvbnN0IHJvd0VtcHR5ID0gdU1pbi5ncmVhdGVyVGhhbih1TWF4KTsKY29uc3QgeEN1dCA9IHNlbGVjdChyb3dFbXB0eSwgZmxvYXQoMC41KSwgY2xhbXAobWl4KHVNaW4sIHVNYXgsIHNpZGUpLCAwLjAsIDEuMCkpOwpjb25zdCB4cyA9IG1peChzaWRlLCB4Q3V0LCBjdXRvdXQubXVsKGZsb2F0KDEpLnN1Yihub0N1dCkpKTsKCmNvbnN0IFAgPSByaWdodEMubXVsKHhzLm11bCgyKS5zdWIoMSkubXVsKHJhZGl1cykpLmFkZCh1cEMubXVsKHlzLm11bCgyKS5zdWIoMSkubXVsKHJhZGl1cykpKTsKLy8gVGhlIHF1YWQgcG9pbnQgcGVyIGZyYWdtZW50OiBQIGlzIGxpbmVhciBvdmVyIGVhY2ggdHJpYW5nbGUsIHNvIGl0cyB2YXJ5aW5nIGlzIGV4YWN0Lgpjb25zdCBQZiA9IHZlcnRleFN0YWdlKFApOwovLyBGcm9tIHRoYXQgcG9pbnQgdG93YXJkIHRoZSBjYW1lcmEgKG9iamVjdCBzcGFjZSksIHBlciBmcmFnbWVudC4gdXYwIGFuZCB0aGUgcGFyYWxsYXggb2Zmc2V0IGRlcGVuZCBvbiBpdAovLyBub24tbGluZWFybHk7IGNvbXB1dGVkIHBlciB2ZXJ0ZXggYW5kIGludGVycG9sYXRlZCwgdGhleSB3b3VsZCBub3QgbWVldCBhdCB0aGUgYm9yZGVycyBiZXR3ZWVuIHN0cmlwcyBvZgovLyBkaWZmZXJlbnQgd2lkdGhzIChhIHN0ZXAgYWNyb3NzIHRoZSB0cnVuaykuCmNvbnN0IGR2ID0gbm9ybWFsaXplKG1vZGVsV29ybGRNYXRyaXhJbnZlcnNlLm11bCh2ZWM0KGNhbWVyYVBvc2l0aW9uLCAxKSkueHl6LnN1YihQZikpOwoKLy8gLS0tIHZpcnR1YWwgZnJhbWUgcHJvamVjdGlvbjogd2hlcmUgUCBsYW5kcyBpbiBlYWNoIGZyYW1lJ3MgaW1hZ2UgLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQpjb25zdCBmcmFtZVVWID0gKGZrOiBUSFJFRS5Ob2RlPCJ2ZWMzIj4sIHJrOiBUSFJFRS5Ob2RlPCJ2ZWMzIj4sIHVrOiBUSFJFRS5Ob2RlPCJ2ZWMzIj4pOiBUSFJFRS5Ob2RlPCJ2ZWMyIj4gPT4gewoJY29uc3QgdCA9IGRvdChQZiwgZmspLmRpdihtYXgoZG90KGR2LCBmayksIDAuMDUpKTsKCWNvbnN0IFBrID0gUGYuc3ViKGR2Lm11bCh0KSk7CglyZXR1cm4gdmVjMihkb3QoUGssIHJrKSwgZG90KFBrLCB1aykpLmRpdihyYWRpdXMubXVsKDIpKS5hZGQoMC41KTsKfTsKY29uc3QgY2VsbEEgPSB2ZXJ0ZXhTdGFnZShpakEpLCBjZWxsQiA9IHZlcnRleFN0YWdlKGlqQiksIGNlbGxDID0gdmVydGV4U3RhZ2UoaWpDKTsKY29uc3Qgd3YgPSB2ZXJ0ZXhTdGFnZSh3KTsKLy8gRnJhZ21lbnQtc2lkZSBmcmFtZSBiYXNlcyBjb21lIGZyb20gdGhlIGNlbGwgdmFyeWluZ3MsIG5vdCBmcm9tIGlqQS9pakIvaWpDOiByZWJ1aWx0IGluIHRoZSBmcmFnbWVudAovLyBzdGFnZSwgdGhlIG5lYXJlc3QtZnJhbWUgYnJhbmNoIChibGVuZCA9IDApIGV2YWx1YXRlZCB0byBjZWxsICgwLCAwKSB0aGVyZSwgc28gZXZlcnkgZnJhbWUgd2FzIHByb2plY3RlZAovLyB3aXRoIHRoZSB3cm9uZyBwbGFuZSB3aGlsZSB0aGUgdGV4dHVyZSBjYW1lIGZyb20gdGhlIHJpZ2h0IGNlbGwuCmNvbnN0IGZBZiA9IGZyYW1lRGlyKGNlbGxBKSwgZkJmID0gZnJhbWVEaXIoY2VsbEIpLCBmQ2YgPSBmcmFtZURpcihjZWxsQyk7CmNvbnN0IHJBZiA9IG5vcm1hbGl6ZShjcm9zcyhZLCBmQWYpKSwgckJmID0gbm9ybWFsaXplKGNyb3NzKFksIGZCZikpLCByQ2YgPSBub3JtYWxpemUoY3Jvc3MoWSwgZkNmKSk7CmNvbnN0IHVBZiA9IGNyb3NzKGZBZiwgckFmKSwgdUJmID0gY3Jvc3MoZkJmLCByQmYpLCB1Q2YgPSBjcm9zcyhmQ2YsIHJDZik7CmNvbnN0IHV2QSA9IGZyYW1lVVYoZkFmLCByQWYsIHVBZik7CmNvbnN0IHV2QiA9IGZyYW1lVVYoZkJmLCByQmYsIHVCZik7CmNvbnN0IHV2QyA9IGZyYW1lVVYoZkNmLCByQ2YsIHVDZik7CgovLyAtLS0gZGVwdGggcGFyYWxsYXggLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0KLy8gQSBzdXJmYWNlIHBvaW50IGF0IGhlaWdodCBoIGFib3ZlIGZyYW1lIGsncyBwbGFuZSAoYWxvbmcgZmspIGlzIGhpdCBieSB0aGUgdmlldyByYXkgYXQKLy8gICB1diA9IHV2MCArIG9mZl9rICogaCAvICgyUiksICBvZmZfayA9IChkdi5yaywgZHYudWspIC8gKGR2LmZrKQovLyBhbmQgdGhlIGJha2Ugc3RvcmVzIGRlcHRoID0gMC41IC0gaCAvICgyUikgKGNhbWVyYSBhdCAyUiwgb3J0aG8gcmFuZ2UgMlIpLCBzbyBoIC8gKDJSKSA9IDAuNSAtIGRlcHRoLgovLyBPbmUgc3RlcDogZGVwdGggaXMgcmVhZCBhdCB1djAgKHRoZSBmbGF0LXBsYW5lIGd1ZXNzKSwgdGhlbiB0aGUgZnJhbWUgaXMgc2FtcGxlZCBhdCB0aGUgc2hpZnRlZCB1di4KLy8gRW1wdHkgdGV4ZWxzIGhvbGQgdGhlIGRlcHRoIG9mIHRoZSBuZWFyZXN0IHN1cmZhY2UgKGRpbGF0ZWQgaW4gdGhlIGJha2UpLCBzbyB0aGUgc2hpZnQgc3RheXMgc21vb3RoIHRoZXJlLgpjb25zdCBwYXJhbGxheE9mZnNldCA9IChmazogVEhSRUUuTm9kZTwidmVjMyI+LCByazogVEhSRUUuTm9kZTwidmVjMyI+LCB1azogVEhSRUUuTm9kZTwidmVjMyI+KTogVEhSRUUuTm9kZTwidmVjMiI+ID0+Cgl2ZWMyKGRvdChkdiwgcmspLCBkb3QoZHYsIHVrKSkuZGl2KG1heChkb3QoZHYsIGZrKSwgMC4wNSkpOwpjb25zdCBweEEgPSBwYXJhbGxheE9mZnNldChmQWYsIHJBZiwgdUFmKTsKY29uc3QgcHhCID0gcGFyYWxsYXhPZmZzZXQoZkJmLCByQmYsIHVCZik7CmNvbnN0IHB4QyA9IHBhcmFsbGF4T2Zmc2V0KGZDZiwgckNmLCB1Q2YpOwoKLy8gLS0tIGZyYWdtZW50OiBzYW1wbGUgMyBmcmFtZXMsIGJsZW5kIC0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQpjb25zdCBpbnNpZGUgPSAocTogVEhSRUUuTm9kZTwidmVjMiI+KTogVEhSRUUuTm9kZTwiZmxvYXQiPiA9PgoJc3RlcCgwLjAsIHEueCkubXVsKHN0ZXAocS54LCAxLjApKS5tdWwoc3RlcCgwLjAsIHEueSkpLm11bChzdGVwKHEueSwgMS4wKSk7CmNvbnN0IGF0bGFzID0gKGNlbGw6IFRIUkVFLk5vZGU8InZlYzIiPiwgcTogVEhSRUUuTm9kZTwidmVjMiI+KTogVEhSRUUuTm9kZTwidmVjMiI+ID0+CgljZWxsLmFkZChjbGFtcChxLCAwLjAwMiwgMC45OTgpKS5kaXYoR1JJRCk7CgovLyBNaXAgbGV2ZWwgZnJvbSB0aGUgdW5zaGlmdGVkIHV2OiB0aGUgc2hpZnQganVtcHMgYXQgZGVwdGggZWRnZXMgYW5kIHdvdWxkIHBpY2sgYSBibHVycnkgbWlwIHRoZXJlLgpjb25zdCBneEEgPSBkRmR4KHV2QSkuZGl2KEdSSUQpLCBneUEgPSBkRmR5KHV2QSkuZGl2KEdSSUQpOwpjb25zdCBneEIgPSBkRmR4KHV2QikuZGl2KEdSSUQpLCBneUIgPSBkRmR5KHV2QikuZGl2KEdSSUQpOwpjb25zdCBneEMgPSBkRmR4KHV2QykuZGl2KEdSSUQpLCBneUMgPSBkRmR5KHV2QykuZGl2KEdSSUQpOwoKY29uc3Qgc2hpZnRlZCA9IChjZWxsOiBUSFJFRS5Ob2RlPCJ2ZWMyIj4sIHEwOiBUSFJFRS5Ob2RlPCJ2ZWMyIj4sIG9mZjogVEhSRUUuTm9kZTwidmVjMiI+LCBneDogVEhSRUUuTm9kZTwidmVjMiI+LCBneTogVEhSRUUuTm9kZTwidmVjMiI+KTogVEhSRUUuTm9kZTwidmVjMiI+ID0+IHsKCWNvbnN0IGRlcHRoID0gbm9ybWFsRGVwdGguc2FtcGxlKGF0bGFzKGNlbGwsIHEwKSkuZ3JhZChneCwgZ3kpLmE7CglyZXR1cm4gcTAuYWRkKG9mZi5tdWwoZmxvYXQoMC41KS5zdWIoZGVwdGgpKSk7Cn07CmNvbnN0IHFBID0gc2hpZnRlZChjZWxsQSwgdXZBLCBweEEsIGd4QSwgZ3lBKTsKY29uc3QgcUIgPSBzaGlmdGVkKGNlbGxCLCB1dkIsIHB4QiwgZ3hCLCBneUIpOwpjb25zdCBxQyA9IHNoaWZ0ZWQoY2VsbEMsIHV2QywgcHhDLCBneEMsIGd5Qyk7Cgpjb25zdCBjQSA9IGFsYmVkby5zYW1wbGUoYXRsYXMoY2VsbEEsIHFBKSkuZ3JhZChneEEsIGd5QSk7CmNvbnN0IGNCID0gYWxiZWRvLnNhbXBsZShhdGxhcyhjZWxsQiwgcUIpKS5ncmFkKGd4QiwgZ3lCKTsKY29uc3QgY0MgPSBhbGJlZG8uc2FtcGxlKGF0bGFzKGNlbGxDLCBxQykpLmdyYWQoZ3hDLCBneUMpOwpjb25zdCBhQSA9IGNBLmEubXVsKGluc2lkZShxQSkpLm11bCh3di54KTsKY29uc3QgYUIgPSBjQi5hLm11bChpbnNpZGUocUIpKS5tdWwod3YueSk7CmNvbnN0IGFDID0gY0MuYS5tdWwoaW5zaWRlKHFDKSkubXVsKHd2LnopOwpjb25zdCBhbHBoYSA9IGFBLmFkZChhQikuYWRkKGFDKTsKY29uc3QgaW52ID0gZmxvYXQoMSkuZGl2KG1heChhbHBoYSwgMC4wMDAxKSk7CmNvbnN0IHJnYiA9IGNBLnJnYi5tdWwoYUEpLmFkZChjQi5yZ2IubXVsKGFCKSkuYWRkKGNDLnJnYi5tdWwoYUMpKS5tdWwoaW52KTsKCmNvbnN0IG5BID0gbm9ybWFsRGVwdGguc2FtcGxlKGF0bGFzKGNlbGxBLCBxQSkpLmdyYWQoZ3hBLCBneUEpLnJnYi5tdWwoMikuc3ViKDEpOwpjb25zdCBuQiA9IG5vcm1hbERlcHRoLnNhbXBsZShhdGxhcyhjZWxsQiwgcUIpKS5ncmFkKGd4QiwgZ3lCKS5yZ2IubXVsKDIpLnN1YigxKTsKY29uc3QgbkMgPSBub3JtYWxEZXB0aC5zYW1wbGUoYXRsYXMoY2VsbEMsIHFDKSkuZ3JhZChneEMsIGd5QykucmdiLm11bCgyKS5zdWIoMSk7CmNvbnN0IG5PYmogPSBub3JtYWxpemUobkEubXVsKGFBKS5hZGQobkIubXVsKGFCKSkuYWRkKG5DLm11bChhQykpLmFkZCh2ZWMzKDAsIDAuMDAwMSwgMCkpKTsKY29uc3QgblZpZXcgPSBub3JtYWxpemUoY2FtZXJhVmlld01hdHJpeC5tdWwodmVjNChtb2RlbE5vcm1hbE1hdHJpeC5tdWwobk9iaiksIDApKS54eXopOwoKb3V0cHV0ID0gewoJcG9zaXRpb25Ob2RlOiBQLAoJY29sb3JOb2RlOiB2ZWM0KHJnYiwgYWxwaGEpLAoJbm9ybWFsTm9kZTogblZpZXcsCn07

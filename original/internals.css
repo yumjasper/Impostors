@@ -1,0 +1,83 @@
+/* Internals: live panels at the bottom of the scene area (/Internals/internals.ts).
+   Lives inside .imp-ui, so it shares its variables (--scene-w, --ink-*). */
+.imp-int {
+	position: absolute;
+	left: 0;
+	bottom: 16px;
+	width: var(--scene-w);
+	display: flex;
+	justify-content: center;
+	gap: 10px;
+	padding: 0 16px;
+	pointer-events: none;
+	user-select: none;
+	font: 10.5px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+	font-variant-numeric: tabular-nums;
+	color: var(--ink-faint);
+	transition: opacity 200ms;
+}
+.imp-int[data-ready="false"] {
+	opacity: 0;
+}
+.imp-int[data-mesh="true"] {
+	opacity: 0.4;
+}
+.imp-int-panel {
+	flex: 0 1 148px;
+	min-width: 0;
+	margin: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.imp-int-view {
+	aspect-ratio: 1;
+	width: 100%;
+	overflow: hidden;
+	border-radius: 10px;
+	background: rgb(16 18 22 / 78%);
+	border: 1px solid rgb(255 255 255 / 7%);
+	box-shadow: 0 6px 18px rgb(0 0 0 / 28%);
+	backdrop-filter: blur(10px);
+	-webkit-backdrop-filter: blur(10px);
+}
+.imp-int-canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+}
+.imp-int-caption {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	min-height: 2.7em;
+	white-space: nowrap;
+	overflow: hidden;
+	text-shadow: 0 1px 2px rgb(0 0 0 / 80%);
+}
+.imp-int-caption span:first-child {
+	color: var(--ink-dim);
+}
+
+/* portrait / narrow: smaller panels at the bottom of the scene area, no captions */
+@media (max-aspect-ratio: 1/1), (max-width: 720px) {
+	.imp-int {
+		bottom: calc(var(--sheet-h) + 10px);
+		transition: bottom 280ms ease, opacity 200ms;
+		gap: 6px;
+		padding: 0 10px;
+	}
+	.imp-int-panel {
+		flex-basis: 76px;
+	}
+	.imp-int-view {
+		border-radius: 8px;
+	}
+	.imp-int-caption {
+		display: none;
+	}
+	/* the opened article leaves no room for them */
+	.imp-ui[data-sheet="open"] .imp-int {
+		display: none;
+	}
+}

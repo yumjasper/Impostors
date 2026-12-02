@@ -1,0 +1,41 @@
+/* @kvy:uniforms {"baseColor":"color","lineColor":"color","minorLines":"float","majorLines":"float","axisLines":"float","checker":"float"} */
+// Prototype floor: two colors and how strongly each kind of line shows.
+//   baseColor   the floor
+//   lineColor   every line; minorLines (1 m grid), majorLines (5 m grid) and axisLines (x = 0, z = 0)
+//               are how far each kind goes from baseColor to lineColor (0 = invisible, 1 = lineColor)
+//   checker     10 m checker: every other square moves this far toward lineColor (0 = off)
+// Lines are antialiased with fwidth and fade out with distance (fog finishes the horizon).
+const { positionWorld, fwidth, abs, fract, min, max, clamp, float, vec4, mix, length, smoothstep, floor, mod } = TSL;
+
+const baseColor = uniforms.baseColor                       ;
+const lineColor = uniforms.lineColor                       ;
+const minorLines = float(uniforms.minorLines);
+const majorLines = float(uniforms.majorLines);
+const axisLines = float(uniforms.axisLines);
+const checkerAmount = float(uniforms.checker);
+
+const p = positionWorld.xz;
+
+// 1 on a line of a grid with the given cell size, px = line width in screen pixels
+const gridLine = (cell        , px        )                      => {
+	const g = p.div(cell);
+	const d = abs(fract(g.sub(0.5)).sub(0.5));
+	const w = fwidth(g).mul(px);
+	const l = d.div(w);
+	return float(1).sub(clamp(min(l.x, l.y), 0.0, 1.0));
+};
+
+const axisLine = (v                     , px        )                      =>
+	float(1).sub(clamp(abs(v).div(fwidth(v).mul(px)), 0.0, 1.0));
+
+const fade = float(1).sub(smoothstep(12.0, 45.0, length(p)));
+const squares = mod(floor(p.x.div(10)).add(floor(p.y.div(10))), 2.0);
+const axes = clamp(axisLine(p.x, 1.6).add(axisLine(p.y, 1.6)), 0.0, 1.0);
+
+// the strongest line wins; the checker is under all of them
+const lines = max(max(gridLine(1, 1.0).mul(minorLines), gridLine(5, 1.4).mul(majorLines)), axes.mul(axisLines)).mul(fade);
+const amount = max(lines, squares.mul(checkerAmount));
+
+output = vec4(mix(baseColor, lineColor, amount), 1);
+
+//# kvy-ts-source=Ly8gUHJvdG90eXBlIGZsb29yOiB0d28gY29sb3JzIGFuZCBob3cgc3Ryb25nbHkgZWFjaCBraW5kIG9mIGxpbmUgc2hvd3MuCi8vICAgYmFzZUNvbG9yICAgdGhlIGZsb29yCi8vICAgbGluZUNvbG9yICAgZXZlcnkgbGluZTsgbWlub3JMaW5lcyAoMSBtIGdyaWQpLCBtYWpvckxpbmVzICg1IG0gZ3JpZCkgYW5kIGF4aXNMaW5lcyAoeCA9IDAsIHogPSAwKQovLyAgICAgICAgICAgICAgIGFyZSBob3cgZmFyIGVhY2gga2luZCBnb2VzIGZyb20gYmFzZUNvbG9yIHRvIGxpbmVDb2xvciAoMCA9IGludmlzaWJsZSwgMSA9IGxpbmVDb2xvcikKLy8gICBjaGVja2VyICAgICAxMCBtIGNoZWNrZXI6IGV2ZXJ5IG90aGVyIHNxdWFyZSBtb3ZlcyB0aGlzIGZhciB0b3dhcmQgbGluZUNvbG9yICgwID0gb2ZmKQovLyBMaW5lcyBhcmUgYW50aWFsaWFzZWQgd2l0aCBmd2lkdGggYW5kIGZhZGUgb3V0IHdpdGggZGlzdGFuY2UgKGZvZyBmaW5pc2hlcyB0aGUgaG9yaXpvbikuCmNvbnN0IHsgcG9zaXRpb25Xb3JsZCwgZndpZHRoLCBhYnMsIGZyYWN0LCBtaW4sIG1heCwgY2xhbXAsIGZsb2F0LCB2ZWM0LCBtaXgsIGxlbmd0aCwgc21vb3Roc3RlcCwgZmxvb3IsIG1vZCB9ID0gVFNMOwoKY29uc3QgYmFzZUNvbG9yID0gdW5pZm9ybXMuYmFzZUNvbG9yIGFzIFRIUkVFLk5vZGU8ImNvbG9yIj47CmNvbnN0IGxpbmVDb2xvciA9IHVuaWZvcm1zLmxpbmVDb2xvciBhcyBUSFJFRS5Ob2RlPCJjb2xvciI+Owpjb25zdCBtaW5vckxpbmVzID0gZmxvYXQodW5pZm9ybXMubWlub3JMaW5lcyk7CmNvbnN0IG1ham9yTGluZXMgPSBmbG9hdCh1bmlmb3Jtcy5tYWpvckxpbmVzKTsKY29uc3QgYXhpc0xpbmVzID0gZmxvYXQodW5pZm9ybXMuYXhpc0xpbmVzKTsKY29uc3QgY2hlY2tlckFtb3VudCA9IGZsb2F0KHVuaWZvcm1zLmNoZWNrZXIpOwoKY29uc3QgcCA9IHBvc2l0aW9uV29ybGQueHo7CgovLyAxIG9uIGEgbGluZSBvZiBhIGdyaWQgd2l0aCB0aGUgZ2l2ZW4gY2VsbCBzaXplLCBweCA9IGxpbmUgd2lkdGggaW4gc2NyZWVuIHBpeGVscwpjb25zdCBncmlkTGluZSA9IChjZWxsOiBudW1iZXIsIHB4OiBudW1iZXIpOiBUSFJFRS5Ob2RlPCJmbG9hdCI+ID0+IHsKCWNvbnN0IGcgPSBwLmRpdihjZWxsKTsKCWNvbnN0IGQgPSBhYnMoZnJhY3QoZy5zdWIoMC41KSkuc3ViKDAuNSkpOwoJY29uc3QgdyA9IGZ3aWR0aChnKS5tdWwocHgpOwoJY29uc3QgbCA9IGQuZGl2KHcpOwoJcmV0dXJuIGZsb2F0KDEpLnN1YihjbGFtcChtaW4obC54LCBsLnkpLCAwLjAsIDEuMCkpOwp9OwoKY29uc3QgYXhpc0xpbmUgPSAodjogVEhSRUUuTm9kZTwiZmxvYXQiPiwgcHg6IG51bWJlcik6IFRIUkVFLk5vZGU8ImZsb2F0Ij4gPT4KCWZsb2F0KDEpLnN1YihjbGFtcChhYnModikuZGl2KGZ3aWR0aCh2KS5tdWwocHgpKSwgMC4wLCAxLjApKTsKCmNvbnN0IGZhZGUgPSBmbG9hdCgxKS5zdWIoc21vb3Roc3RlcCgxMi4wLCA0NS4wLCBsZW5ndGgocCkpKTsKY29uc3Qgc3F1YXJlcyA9IG1vZChmbG9vcihwLnguZGl2KDEwKSkuYWRkKGZsb29yKHAueS5kaXYoMTApKSksIDIuMCk7CmNvbnN0IGF4ZXMgPSBjbGFtcChheGlzTGluZShwLngsIDEuNikuYWRkKGF4aXNMaW5lKHAueSwgMS42KSksIDAuMCwgMS4wKTsKCi8vIHRoZSBzdHJvbmdlc3QgbGluZSB3aW5zOyB0aGUgY2hlY2tlciBpcyB1bmRlciBhbGwgb2YgdGhlbQpjb25zdCBsaW5lcyA9IG1heChtYXgoZ3JpZExpbmUoMSwgMS4wKS5tdWwobWlub3JMaW5lcyksIGdyaWRMaW5lKDUsIDEuNCkubXVsKG1ham9yTGluZXMpKSwgYXhlcy5tdWwoYXhpc0xpbmVzKSkubXVsKGZhZGUpOwpjb25zdCBhbW91bnQgPSBtYXgobGluZXMsIHNxdWFyZXMubXVsKGNoZWNrZXJBbW91bnQpKTsKCm91dHB1dCA9IHZlYzQobWl4KGJhc2VDb2xvciwgbGluZUNvbG9yLCBhbW91bnQpLCAxKTsK

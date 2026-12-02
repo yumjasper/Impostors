@@ -1,0 +1,4 @@
+const { vec4 } = TSL;
+// solid green for the strip wireframe overlay (overrides the shader's colorNode)
+output = vec4(0.24, 1.0, 0.6, 1.0);
+//# kvy-ts-source=Y29uc3QgeyB2ZWM0IH0gPSBUU0w7Ci8vIHNvbGlkIGdyZWVuIGZvciB0aGUgc3RyaXAgd2lyZWZyYW1lIG92ZXJsYXkgKG92ZXJyaWRlcyB0aGUgc2hhZGVyJ3MgY29sb3JOb2RlKQpvdXRwdXQgPSB2ZWM0KDAuMjQsIDEuMCwgMC42LCAxLjApOw==

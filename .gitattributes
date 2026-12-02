@@ -1,0 +1,5 @@
+* text=auto eol=lf
+original/** -text
+start.cmd text eol=crlf
+*.webp -text
+*.glb -text

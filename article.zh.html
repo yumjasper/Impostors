@@ -1,0 +1,1182 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>八面体替身完整中文教程</title><link rel="stylesheet" href="./showcase.css"><style>body{margin:0;background:#11151a;color:#e3e1db;font-family:system-ui,"Microsoft YaHei",sans-serif}.imp-article{position:relative!important;inset:auto!important;width:auto!important;max-width:960px;height:auto!important;max-height:none!important;margin:auto;padding:32px!important;overflow:visible!important;font-family:inherit!important}p,li{line-height:1.85}a{color:#a2d5be}</style></head><body><main class="imp-article"><a href="./index.html">返回交互演示</a><header class="doc-head">
+<h1>八面体 Impostor<br>three.js TSL 实战教程</h1>
+<ul>
+<li>条带轮廓裁剪</li>
+<li>三帧混合</li>
+<li>深度视差</li>
+</ul>
+<p class="doc-meta">Kvyverse · three.js r186（WebGPU）· TSL · Blender 5.2.0 LTS</p>
+<p class="doc-meta">原作者：kvy · CC BY 4.0 · 中文翻译与本地适配版 · <a href="https://kvyverse.com/octahedral-tree-impostors" target="_blank" rel="noreferrer">原版</a></p></header>
+
+<p class="lead">用16个三角形绘制一棵原本有6,265个三角形的树。我们用 impostor（图像替身）代替树模型：一张平面卡片，显示从最接近当前相机方向拍摄的树木图像。卡片不是完整矩形，而是沿树的轮廓裁成8条水平条带，让 GPU 需要着色的像素约减半。左侧场景实时展示结果；切换“条带”“混合”“视差”和“原始模型”进行比较。</p>
+
+<figure>
+<img src="./original/fig_overview.webp" alt="Source mesh, atlas of 64 views, impostor with strips">
+<figcaption>整体思路：从64个方向将树渲染到一张纹理中，再绘制经过裁剪的卡片，显示对应方向的图像。</figcaption>
+</figure>
+
+<h2>工作原理</h2>
+
+<h4>1. 将64个视角烘焙到一张纹理</h4>
+<p>从围绕树的上半球中分布的64个方向渲染树，将图像按8 × 8排列打包成一张图集（atlas）。另一张布局相同的图集保存法线，使替身仍能接受光照。</p>
+<figure>
+<img src="./original/fig_atlas_strips.webp" alt="Albedo atlas">
+<figcaption>反照率图集：边缘单元对应地平线方向，中央单元对应俯视方向。绿色框是每张图像记录的条带。</figcaption>
+</figure>
+
+<h4>2. 保存每张图像的轮廓</h4>
+<p>每张图像分成8行，每行记录树的左右边界。每张图像只需16个小整数，占8字节。</p>
+<figure>
+<img src="./original/fig_frame_strips.webp" alt="One picture with eight strips">
+<figcaption>一张图像及其8条条带。边缘向外对齐到图像宽度的1/32步长。</figcaption>
+</figure>
+
+<h4>3. 选择当前相机对应的图像</h4>
+<p>顶点着色器将树到相机的方向映射为8 × 8网格上的点，最近的网格点就是要显示的图像。为平滑运动，后续会混合周围的三个网格点。</p>
+<figure>
+<img src="./original/fig_pick.svg" alt="Camera direction to grid point">
+<figcaption>相机方向变成帧网格上的点 g：四舍五入得到单帧，或混合包围它的三角形 A、B、C。</figcaption>
+</figure>
+
+<h4>4. 裁剪卡片并绘制</h4>
+<p>卡片由8条条带组成。顶点着色器将每条条带的左右顶点移至所选图像存储的边界。片元着色器照常采样图像并执行透明度测试，但处理面积小得多。</p>
+<figure>
+<img src="./original/fig_quad_vs_strips.webp" alt="Full card and cut card">
+<figcaption>左：完整矩形卡片。右：同一图像的8条裁剪条带。绿色线之外的区域完全不参与着色。</figcaption>
+</figure>
+
+<h4>5. 利用深度校正视差</h4>
+<p>图像是平面的，树却不是。混合三张图像时，位于中心前方或后方的树木表面，在各图像中的位置不同，导致混合过程中图像滑动。法线图集同时保存深度，使片元着色器能找到视线在各图像中真正碰到树的位置，并在同一表面位置采样三帧。</p>
+
+<h2>第一部分：资产</h2>
+
+<p>运行时需要三个文件和一个数值。第三部分介绍它们的制作流程，这里先说明其内容。</p>
+
+<div class="table">
+<table>
+<thead><tr><th>文件</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td><code>impostor_albedo_alpha.webp</code></td><td>2048 × 2048，8 × 8个256像素单元。RGB：不含光照的颜色。A：覆盖率。使用 sRGB。</td></tr>
+<tr><td><code>impostor_normal_depth.webp</code></td><td>布局相同。RGB：世界空间法线（Y轴向上），编码为 n * 0.5 + 0.5。A：沿图像视轴的深度，捕获球前侧为0，经过球心的平面为0.5，后侧为1；空白纹素填入最近表面的深度。使用线性空间，不做 sRGB 解码。</td></tr>
+<tr><td><code>impostor_data.json</code></td><td>捕获半径与中心，以及每张图像的条带边界和轮廓半径。</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="code"><div class="code-head"><span class="code-lang">JSON</span><span class="code-file">impostor_data.json (shortened)</span></div><pre data-lang="json">{
+  "grid": 8,
+  "radius": 3.721,
+  "center": [-0.039, 3.39, 0.064],
+  "packed": [[2843189228, 914911778], [2843189228, 914911778], ...],
+  "silhouette": [0.5039, 0.5039, ...]
+}</pre></div>
+
+<h3>捕获半径与中心</h3>
+<p>每张图像都是围绕 center、半径 R = 3.721 的同一球体的正交视图，覆盖范围恰为2R × 2R米。因此卡片宽高都必须是2R，承载卡片的网格必须放在 center。</p>
+
+<h3>单元与方向的对应关系</h3>
+<p>单元 (i, j) 是第 i 列、第 j 行，从图像底部开始计数。默认 flipY = true 时，对应纹理 UV 为 (i, j) / 8。每个单元的捕获方向如下：</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript</span><span class="code-file">frameDirection.ts</span></div><pre data-lang="ts">// direction from the tree center towards the camera of cell (i, j), three.js axes (y up)
+function frameDirection(i: number, j: number): THREE.Vector3 {
+	const ex = (i / 7) * 2 - 1;
+	const ey = (j / 7) * 2 - 1;
+	const px = (ex + ey) / 2;
+	const py = (ex - ey) / 2;
+	return new THREE.Vector3(px, 1 - Math.abs(px) - Math.abs(py), -py).normalize();
+}</pre></div>
+
+<p>网格边界对应地平线，中央四个单元几乎垂直俯视。每张图像的横轴为 normalize(cross(up, dir))，纵轴为 cross(dir, x)，其中 up = (0, 1, 0)。着色器准确重建这些轴。</p>
+
+<h3>条带边界</h3>
+<p>packed 为每张图像保存两个32位整数，先是全部左边界，再是全部右边界。第 r 行（0为底行）占位4r至4r + 3。左右边界分别覆盖图像的左半和右半，各有16个量化等级，步长为1/32：</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript</span><span class="code-file">decode.ts</span></div><pre data-lang="ts">const q = (word: number, row: number): number =&gt; (word &gt;&gt;&gt; (row * 4)) &amp; 15;
+
+const left = q(packed[frame][0], row) / 32;          // 0 .. 15/32
+const right = (q(packed[frame][1], row) + 17) / 32;  // 17/32 .. 1
+// q = (15, 0) is reserved: the row is empty</pre></div>
+
+<figure>
+<img src="./original/fig_bits_v2.svg" alt="Bit layout">
+<figcaption>每张图像两个32位字，每行4位。</figcaption>
+</figure>
+
+<h2>第二部分：构建替身</h2>
+
+<p>替身是一个网格配一个节点材质。全部逻辑位于三个节点输入：positionNode（顶点阶段）、colorNode 和 normalNode。从最简单的可用版本开始，每一步增加一项功能。</p>
+
+<h3>步骤1：条带网格</h3>
+<p>8条条带，每条4个顶点。着色器重建每个顶点，因此重要的只有顶点属于哪个角：uv.x 表示左右侧（0为左，1为右），uv.y 编码行号及上下侧。初始位置覆盖完整卡片，只为保证视锥剔除和包围盒正确。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · three.js</span><span class="code-file">createStripGeometry.ts</span></div><pre data-lang="ts">function createStripGeometry(R: number): THREE.BufferGeometry {
+	const position: number[] = [];
+	const uv: number[] = [];
+	const index: number[] = [];
+	for (let row = 0; row &lt; 8; row++) {
+		const first = position.length / 3;
+		for (const [side, top] of [[0, 0], [1, 0], [1, 1], [0, 1]]) {
+			position.push(side ? R : -R, -R + (2 * R * (row + top)) / 8, 0);
+			uv.push(side, row * 2 + top);                 // uv.y = 2 * row + top
+		}
+		index.push(first, first + 1, first + 2, first, first + 2, first + 3);
+	}
+	const g = new THREE.BufferGeometry();
+	g.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
+	g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+	g.setIndex(index);
+	return g;
+}</pre></div>
+
+<p>每条条带都有独立的4个顶点，使上一行的顶部与下一行的底部可以移动到不同的边界。</p>
+
+<h3>步骤2：从相机方向到图像</h3>
+<p>将相机位置转换到替身的对象空间，使替身可以移动和旋转。利用半八面体映射，将方向编码到8 × 8网格，这是 frameDirection 的逆变换。图集在 Blender 中渲染，Z轴向上，因此先转换坐标系。低于地平线的视角使用地平线图像。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 2: pick a frame</span></div><pre data-lang="ts">// direction from the impostor center to the camera, object space, y up
+const d = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz);
+
+// hemi-octahedral encode (atlas axes: z up)
+const b = vec3(d.x, d.z.negate(), max(d.y, 0));
+const p = b.xy.div(abs(b.x).add(abs(b.y)).add(b.z));
+const grid = vec2(p.x.add(p.y), p.x.sub(p.y)).mul(0.5).add(0.5).mul(7);   // 0..7
+
+const ij = clamp(round(grid), 0, 7);                 // nearest picture
+
+// direction of picture ij and its image axes (same math as frameDirection)
+const frameDir = (ij) =&gt; {
+	const e = ij.div(7).mul(2).sub(1);
+	const q = vec2(e.x.add(e.y), e.x.sub(e.y)).mul(0.5);
+	const f = normalize(vec3(q.x, q.y, float(1).sub(abs(q.x)).sub(abs(q.y))));
+	return vec3(f.x, f.z, f.y.negate());             // back to y up
+};
+const f = frameDir(ij);
+const right = normalize(cross(vec3(0, 1, 0), f));
+const up = cross(f, right);</pre></div>
+
+<h3>步骤3：在完整卡片上显示图像</h3>
+<p>将条带顶点转换成位于图像自身平面内的2R × 2R卡片，并从图集对应单元采样相同位置。这已经是可用的替身，只是尚未裁剪。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 3: card and atlas lookup</span></div><pre data-lang="ts">const R = float(radius);                              // 3.721
+
+const side = uv().x;                                  // 0 left, 1 right
+const row = floor(uv().y.mul(0.5));                   // 0..7
+const y = row.add(uv().y.sub(row.mul(2))).div(8);     // 0..1 bottom to top
+const x = side;                                       // step 4 replaces this line
+
+const position = right.mul(x.mul(2).sub(1).mul(R))
+	.add(up.mul(y.mul(2).sub(1).mul(R)));
+
+const atlasUV = vertexStage(ij.add(vec2(x, y)).div(8));
+const color = albedoMap.sample(atlasUV);              // rgb + coverage
+
+material.positionNode = position;
+material.colorNode = color;                           // alpha feeds alphaTest
+material.alphaTest = 0.5;</pre></div>
+
+<p>vertexStage 在每个顶点计算数值并插值。所有顶点的单元索引相同，图像坐标在条带内线性变化，因此不会损失信息。</p>
+
+<h3>步骤4：裁剪条带</h3>
+<p>用当前图像、当前行存储的边界替换 x = side。注意：three.js 将 uniformArray 数值保存为32位浮点数，只能精确表示不超过2<sup>24</sup>的整数。打包数据使用全部32位，因此将其分成两个16位半字传入，再在着色器中拼回。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript</span><span class="code-file">step 4: on the CPU</span></div><pre data-lang="ts">// [leftLo, leftHi, rightLo, rightHi] per picture, every value below 65536
+const halves = data.packed.flatMap(([left, right]) =&gt;
+	[left &amp; 0xffff, left &gt;&gt;&gt; 16, right &amp; 0xffff, right &gt;&gt;&gt; 16]);</pre></div>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 4: in the shader</span></div><pre data-lang="ts">const BOUNDS = uniformArray(halves, "float");
+
+// 4-bit value of `row` in the word stored at BOUNDS[k] and BOUNDS[k + 1]
+const nibble = (k, row) =&gt; {
+	const word = uint(BOUNDS.element(k)).bitOr(uint(BOUNDS.element(k.add(1))).shiftLeft(uint(16)));
+	return word.shiftRight(uint(row).mul(uint(4))).bitAnd(uint(15));
+};
+
+const k = int(ij.y).mul(8).add(int(ij.x)).mul(4);     // first value of this picture
+const qLeft = nibble(k, row);
+const qRight = nibble(k.add(2), row);
+const xLeft = float(qLeft).div(32);
+const xRight = float(qRight).add(17).div(32);
+const empty = qLeft.equal(uint(15)).and(qRight.equal(uint(0)));
+
+const x = select(empty, float(0.5), mix(xLeft, xRight, side));   // empty rows collapse</pre></div>
+
+<p>x 同时用于顶点位置与图集采样，因此裁剪后显示的像素完全相同，只是处理的像素更少。</p>
+
+<h3>步骤5：光照</h3>
+<p>法线图集保存对象空间法线。在相同坐标采样，将法线变换到视图空间，传给 normalNode；标准材质便可像普通网格一样为替身计算光照。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 5: normals</span></div><pre data-lang="ts">const n = normalize(normalMap.sample(atlasUV).rgb.mul(2).sub(1));
+material.normalNode = normalize(cameraViewMatrix.mul(vec4(modelNormalMatrix.mul(n), 0)).xyz);</pre></div>
+
+<p>此时替身已经完整，但相机跨越单元边界时图像会突然切换，卡片也随每张图像倾斜。接下来的两步解决这些问题。</p>
+
+<h3>步骤6：混合三张图像</h3>
+<p>网格点 g 总在三张图像构成的三角形内。以随 g 变化的权重显示三帧，让所有过渡保持连续。</p>
+
+<figure>
+<img src="./original/fig_blend3.webp" alt="Three weighted frames">
+<figcaption>相邻三帧按 g 到各顶点的接近程度加权，合成中间视角。</figcaption>
+</figure>
+
+<p>相对于步骤3，有三项变化：</p>
+<ol>
+<li>选择三张图像及其权重，而非一张；</li>
+<li>卡片改为朝向相机，因为无法同时朝向三张图像；</li>
+<li>对于每张图像，求卡片上的点在该图像中的投影位置：沿视线方向移动到图像平面，再读取图像坐标。</li>
+</ol>
+
+<figure>
+<img src="./original/fig_blend_v2.svg" alt="Weights inside one grid cell">
+<figcaption>沿单元对角线划分三角形，确定三帧及权重。</figcaption>
+</figure>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 6: three pictures and their weights</span></div><pre data-lang="ts">const base = clamp(floor(grid), 0, 6);
+const t = clamp(grid.sub(base), 0, 1);
+const ijA = base;
+const ijB = base.add(select(t.x.greaterThan(t.y), vec2(1, 0), vec2(0, 1)));
+const ijC = base.add(vec2(1, 1));
+const w = vec3(float(1).sub(max(t.x, t.y)), abs(t.x.sub(t.y)), min(t.x, t.y));   // sums to 1
+
+const axes = (ij) =&gt; {
+	const f = frameDir(ij);
+	const r = normalize(cross(vec3(0, 1, 0), f));
+	return { f, r, u: cross(f, r) };
+};
+const A = axes(ijA), B = axes(ijB), C = axes(ijC);</pre></div>
+
+<figure>
+<img src="./original/fig_projection_v2.svg" alt="Card point projected into a picture">
+<figcaption>俯视示意：卡片朝向相机，图像 k 从方向 fk 捕获。卡片点 P 在图像 k 中对应 P′。</figcaption>
+</figure>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 6: camera-facing card and per-picture coordinates</span></div><pre data-lang="ts">// the card faces the camera (the tiny x nudge keeps it defined from straight above)
+const rightC = normalize(cross(vec3(0, 1, 0), d.add(vec3(0.0001, 0, 0))));
+const upC = cross(d, rightC);
+const P = rightC.mul(x.mul(2).sub(1).mul(R)).add(upC.mul(y.mul(2).sub(1).mul(R)));
+
+// slide P along the view direction onto the plane of picture k, read its image coordinates
+const pictureUV = ({ f, r, u }) =&gt; {
+	const Pk = P.sub(d.mul(dot(P, f).div(max(dot(d, f), 0.05))));
+	return vec2(dot(Pk, r), dot(Pk, u)).div(R.mul(2)).add(0.5);
+};
+const uvA = vertexStage(pictureUV(A)), uvB = vertexStage(pictureUV(B)), uvC = vertexStage(pictureUV(C));
+const cellA = vertexStage(ijA), cellB = vertexStage(ijB), cellC = vertexStage(ijC);
+const wv = vertexStage(w);
+
+material.positionNode = P;</pre></div>
+
+<p>在片元阶段，按权重和覆盖率混合三种颜色。覆盖率加权可避免某帧的透明区域使其他帧变暗。透明度测试作用于混合覆盖率，使轮廓平滑变形。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 6: blend in the fragment stage</span></div><pre data-lang="ts">const read = (map, cell, q) =&gt; map.sample(cell.add(clamp(q, 0.002, 0.998)).div(8));
+const inside = (q) =&gt; step(0, q.x).mul(step(q.x, 1)).mul(step(0, q.y)).mul(step(q.y, 1));
+
+const cA = read(albedoMap, cellA, uvA), cB = read(albedoMap, cellB, uvB), cC = read(albedoMap, cellC, uvC);
+const aA = cA.a.mul(inside(uvA)).mul(wv.x);
+const aB = cB.a.mul(inside(uvB)).mul(wv.y);
+const aC = cC.a.mul(inside(uvC)).mul(wv.z);
+const alpha = aA.add(aB).add(aC);
+const rgb = cA.rgb.mul(aA).add(cB.rgb.mul(aB)).add(cC.rgb.mul(aC)).div(max(alpha, 0.0001));
+material.colorNode = vec4(rgb, alpha);
+
+// normals: same weights
+const nOf = (cell, q) =&gt; read(normalMap, cell, q).rgb.mul(2).sub(1);
+const n = normalize(nOf(cellA, uvA).mul(aA).add(nOf(cellB, uvB).mul(aB)).add(nOf(cellC, uvC).mul(aC)));
+material.normalNode = normalize(cameraViewMatrix.mul(vec4(modelNormalMatrix.mul(n), 0)).xyz);</pre></div>
+
+<h3>步骤7：三帧对应的条带</h3>
+<p>每条条带必须覆盖三帧的全部轮廓。逐行取三帧中最宽的边界，并在左右各加一个步长（1/32），因为点从一帧平面投影到另一帧时会略微移动。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 7: union of three outlines</span></div><pre data-lang="ts">// (left, right) of this row in one picture; an empty row returns (1, 0) and drops out of min/max
+const rowEdges = (ij) =&gt; {
+	const k = int(ij.y).mul(8).add(int(ij.x)).mul(4);
+	const qL = nibble(k, row), qR = nibble(k.add(2), row);
+	const empty = qL.equal(uint(15)).and(qR.equal(uint(0)));
+	return select(empty, vec2(1, 0), vec2(float(qL).div(32), float(qR).add(17).div(32)));
+};
+const eA = rowEdges(ijA), eB = rowEdges(ijB), eC = rowEdges(ijC);
+const left = min(eA.x, min(eB.x, eC.x)).sub(1 / 32);
+const rightEdge = max(eA.y, max(eB.y, eC.y)).add(1 / 32);
+const x = select(left.greaterThan(rightEdge), float(0.5), clamp(mix(left, rightEdge, side), 0, 1));</pre></div>
+
+<p>这足以处理地平线上方约30°以内的视角。更高处，相邻图像会绕视轴发生相对旋转，各帧的行不再与卡片行对齐。演示也处理了这种情况，第四部分解释方法。</p>
+
+<figure>
+<img src="./original/fig_elevated.webp" alt="Views from 45 degrees and from above">
+<figcaption>约45°俯视（左）与几乎垂直俯视（右）的混合替身。</figcaption>
+</figure>
+
+<h3>步骤8：利用深度校正视差</h3>
+<p>步骤6将卡片点投影到各帧经过中心的平面，仅对恰在该平面的表面点正确。平面前后位置的点在三帧中落点不同，混合后出现两三重影，且随权重变化滑动。本树模型的树干最明显：俯视时，树干底部远低于中心。</p>
+
+<figure>
+<img src="./original/fig_parallax.webp" alt="Mesh, impostor without depth, impostor with depth">
+<figcaption>地平线上方约50°，透视相机距离与演示相同。左：原始模型。中：步骤1至7的替身（视差关闭）。右：本步骤校正后（视差开启）。浅绿线为模型轮廓。</figcaption>
+</figure>
+
+<p>法线图集的 Alpha 通道记录真正的表面位置。烘焙相机距中心2R，正交深度范围为2R，存储 depth = (Z - R) / 2R，其中 Z 是距相机的距离。因此纹素位于图像平面前 h = 2R * (0.5 - depth) 处。经过卡片点的视线与图像 k 表面的交点为：</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">Math</span><span class="code-file">step 8</span></div><pre data-lang="text">uv  = uv0 + off * (0.5 - depth)
+off = (dot(v, r), dot(v, u)) / dot(v, f)</pre></div>
+
+<p>uv0 是步骤6的平面采样坐标，f、r、u 是图像坐标轴，v 是卡片点到相机的方向。真正交点的深度在采样前未知，因此先在 uv0 读取一次深度，再在偏移后的坐标采样：单次校正，每像素增加三次纹理读取（从6次增为9次）。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">step 8: depth parallax (replaces the lookups of step 6)</span></div><pre data-lang="ts">// per fragment: the card point and the ray from it to the camera
+const Pf = vertexStage(P);
+const v = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz.sub(Pf));
+
+const pictureUV = ({ f, r, u }) =&gt; {
+	const Pk = Pf.sub(v.mul(dot(Pf, f).div(max(dot(v, f), 0.05))));
+	return vec2(dot(Pk, r), dot(Pk, u)).div(R.mul(2)).add(0.5);
+};
+const offset = ({ f, r, u }) =&gt; vec2(dot(v, r), dot(v, u)).div(max(dot(v, f), 0.05));
+
+// read the depth at the plane lookup, move along the ray; the mip level comes from the
+// unshifted coordinate, because the shift jumps at depth edges
+const lookup = (pic, cell) =&gt; {
+	const uv0 = pictureUV(pic);
+	const gx = dFdx(uv0).div(8), gy = dFdy(uv0).div(8);
+	const depth = read(normalMap, cell, uv0).grad(gx, gy).a;
+	return { uv: uv0.add(offset(pic).mul(float(0.5).sub(depth))), gx, gy };
+};
+const a = lookup(A, cellA), b = lookup(B, cellB), c = lookup(C, cellC);
+
+// the blend of step 6, at the shifted coordinates
+const cA = read(albedoMap, cellA, a.uv).grad(a.gx, a.gy);   // same for B, C and the normals
+const aA = cA.a.mul(inside(a.uv)).mul(wv.x);</pre></div>
+
+<p>以下三个细节决定效果：</p>
+<ul>
+<li>射线来自相机而非中心。步骤2至7对整张卡片使用同一方向 d，相当于相机无限远。深度校正不能这样做：在演示距离的透视相机下，轮廓几乎没有改善。必须使用每个卡片点到相机的射线，见下表。</li>
+<li>逐片元计算，而非逐顶点。v 随点的位置变化，uv0 和 off 在卡片上不再线性。若逐顶点计算再插值，不同宽度条带的交界会不一致，树干在每行边界产生台阶。本演示的早期版本正有此问题。仅将线性的卡片点通过 vertexStage 传递；v、uv0 和 off 均逐片元计算。</li>
+<li>填充深度。空白纹素通常深度为1，即球体后侧。在轮廓外读取它会将坐标甩到远处，所以烘焙时用最近表面的深度填充空白纹素（第三部分D）。用覆盖率缩放偏移看似安全，却会抵消大部分改善，因为轮廓无法扩展到平面采样范围之外。</li>
+</ul>
+
+<div class="table">
+<table>
+<thead><tr><th>替身与模型轮廓的交并比（IoU）</th><th class="num">平均值</th></tr></thead>
+<tbody>
+<tr><td>步骤1至7，无深度校正（视差关闭）</td><td class="num">0.823</td></tr>
+<tr><td>深度校正，整张卡片使用同一方向 d</td><td class="num">0.836</td></tr>
+<tr><td>深度校正，每个点使用到相机的射线（视差开启）</td><td class="num">0.944</td></tr>
+<tr><td>相同方法，增加第二次校正</td><td class="num">0.954</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>通过着色器的 CPU 副本与 Blender 模型渲染比较测得：五个地平线上方8°至68°的视角，透视相机距中心16.3米。第二次校正增加三次读取，仅提升约0.01，所以演示保留一次。步骤7的条带保持不变，在12个测试视角中偏移采样均未越界。演示使用第二个材质着色器 ImpostorStripsParallax 和第二份替身网格，视差开关在两者之间切换。</p>
+
+<h3>步骤9：材质与场景</h3>
+<p>普通 three.js 中，将节点接入 MeshStandardNodeMaterial。两个纹理设置很重要：法线图集不能按 sRGB 解码，两张图集都应采用边缘钳制。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · three.js</span><span class="code-file">setup.ts</span></div><pre data-lang="ts">import * as THREE from "three/webgpu";
+import { texture } from "three/tsl";
+
+const albedoTex = await new THREE.TextureLoader().loadAsync("impostor_albedo_alpha.webp");
+const normalTex = await new THREE.TextureLoader().loadAsync("impostor_normal_depth.webp");
+albedoTex.colorSpace = THREE.SRGBColorSpace;
+normalTex.colorSpace = THREE.NoColorSpace;            // data, not color
+for (const t of [albedoTex, normalTex]) t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+
+const albedoMap = texture(albedoTex);
+const normalMap = texture(normalTex);
+const radius = data.radius;
+
+const material = new THREE.MeshStandardNodeMaterial({ roughness: 1, alphaTest: 0.5 });
+// ... nodes from steps 2 to 8 ...
+material.positionNode = P;
+material.colorNode = vec4(rgb, alpha);
+material.normalNode = normalView;
+
+const impostor = new THREE.Mesh(createStripGeometry(data.radius), material);
+impostor.position.fromArray(data.center);             // the card is centered on the capture sphere
+scene.add(impostor);</pre></div>
+
+<p>在 Kvyverse 中，相同代码作为材质着色器资产，赋值 output = { positionNode, colorNode, normalNode }，纹理与半径作为资产 uniform（uniforms.albedo、uniforms.normalDepth、uniforms.radius）。在纹理检查器中将法线图集设为 LinearSRGBColorSpace，以步骤1的顶点数据创建自由几何资产，并将网格放在 center。本演示中不含与包含步骤8的完整着色器如下：</p>
+
+<details class="code-full">
+<summary>Full shader · ImpostorStrips (TSL material shader)</summary>
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">ImpostorStrips</span></div><pre data-lang="ts">// Octahedral impostor with 3-frame blending and an 8-row cutout.
+// Atlas: 8x8 hemi-octahedral frames (baked in Blender, Z-up), frame (i,j) at uv cell (i/8, j/8), j=0 at the bottom.
+// Per frame: uint2 = (8 x minX, 8 x maxX), 4 bits each, step 1/32, maxX stored as q-17.
+// Here each uint is split into two 16-bit halves: [minLo, minHi, maxLo, maxHi] per frame.
+// Mesh: 8 strips x 4 verts; uv.x = side (0 left, 1 right; +2 = full-quad comparison mesh), uv.y = row*2 + top.
+// Blending (Shaderbits): the 3 grid frames around the view direction, weights from the grid triangle,
+// each frame sampled through a virtual projection of the camera-facing quad onto that frame's plane.
+// Strips: union over the 3 frames of (row bounds widened by roll) ∩ (silhouette circle chord).
+// Uniforms: albedo, normalDepth (texture), radius, cutout (0..1), blend (0 = nearest frame, 1 = 3-frame blend).
+const {
+	float, int, uint, vec2, vec3, vec4, uv, uniformArray,
+	cameraPosition, modelWorldMatrixInverse, modelNormalMatrix, cameraViewMatrix,
+	normalize, abs, max, min, clamp, round, floor, cross, dot, select, vertexStage, mix, step,
+} = TSL;
+
+const GRID = 8;
+const G1 = GRID - 1;
+const MARGIN = 1 / 32;
+const BOUNDS = uniformArray([/* 256 numbers: "packed" split into 16-bit halves */], "float");
+// per frame: radius of the circle around the frame center that holds every opaque pixel (frame-uv units)
+const RADIUS = uniformArray([/* 64 numbers: "silhouette" */], "float");
+
+const radius = float(uniforms.radius);
+const cutout = float(uniforms.cutout);
+const blendOn = float(uniforms.blend).greaterThan(0.5);
+const albedo = uniforms.albedo as THREE.TextureNode;
+const normalDepth = uniforms.normalDepth as THREE.TextureNode;
+const Y = vec3(0, 1, 0);
+
+// --- view direction in object space -&gt; hemi-octahedral grid -------------------------------
+const d3 = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz);
+// three (Y-up) -&gt; Blender (Z-up): bx = x, by = -z, bz = y; below the horizon clamps to it
+const db = vec3(d3.x, d3.z.negate(), max(d3.y, 0.0));
+const p = db.xy.div(abs(db.x).add(abs(db.y)).add(db.z));
+const grid = vec2(p.x.add(p.y), p.x.sub(p.y)).mul(0.5).add(0.5).mul(G1);
+
+// 3 frames of the grid triangle containing the view, and their weights
+const base = clamp(floor(grid), 0.0, float(G1 - 1));
+const f = clamp(grid.sub(base), 0.0, 1.0);
+const offB = select(f.x.greaterThan(f.y), vec2(1, 0), vec2(0, 1));
+const nearest = clamp(round(grid), 0.0, float(G1));
+const ijA = select(blendOn, base, nearest);
+const ijB = select(blendOn, base.add(offB), nearest);
+const ijC = select(blendOn, base.add(vec2(1, 1)), nearest);
+const w = select(
+	blendOn,
+	vec3(float(1).sub(max(f.x, f.y)), abs(f.x.sub(f.y)), min(f.x, f.y)),
+	vec3(1, 0, 0),
+);
+
+// frame direction (decode, Blender -&gt; three) and the basis the frame was rendered with
+const frameDir = (ij: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec3"&gt; =&gt; {
+	const e = ij.div(G1).mul(2).sub(1);
+	const fp = vec2(e.x.add(e.y).mul(0.5), e.x.sub(e.y).mul(0.5));
+	const fb = normalize(vec3(fp.x, fp.y, float(1).sub(abs(fp.x)).sub(abs(fp.y))));
+	return vec3(fb.x, fb.z, fb.y.negate());
+};
+const fA = frameDir(ijA), fB = frameDir(ijB), fC = frameDir(ijC);
+const rA = normalize(cross(Y, fA)), rB = normalize(cross(Y, fB)), rC = normalize(cross(Y, fC));
+const uA = cross(fA, rA), uB = cross(fB, rB), uC = cross(fC, rC);
+
+// camera-facing quad basis (tiny x nudge keeps it defined straight from above)
+const rightC = normalize(cross(Y, d3.add(vec3(0.0001, 0, 0))));
+const upC = cross(d3, rightC);
+
+// --- strip bounds: union over the 3 frames --------------------------------------------------
+// uv.x &gt;= 2 marks the full-quad comparison mesh (same 8 strips, never cut)
+const noCut = step(1.5, uv().x);
+const side = uv().x.sub(noCut.mul(2));
+const rowF = floor(uv().y.mul(0.5));
+const top = uv().y.sub(rowF.mul(2));
+const ys = rowF.add(top).div(8);
+
+// 4-bit value of row `row` from the packed uint at BOUNDS[base4], BOUNDS[base4 + 1]
+const unpackRow = (base4: THREE.Node&lt;"int"&gt;, row: THREE.Node&lt;"float"&gt;): THREE.Node&lt;"uint"&gt; =&gt; {
+	const lo = uint(BOUNDS.element(base4) as unknown as THREE.Node&lt;"float"&gt;);
+	const hi = uint(BOUNDS.element(base4.add(1)) as unknown as THREE.Node&lt;"float"&gt;);
+	return lo.bitOr(hi.shiftLeft(uint(16))).shiftRight(uint(row).mul(uint(4))).bitAnd(uint(15));
+};
+// (xMin, xMax) of one row of one frame; an empty row gives (1, 0), the neutral element of the union
+const packedRow = (fi: THREE.Node&lt;"int"&gt;, row: THREE.Node&lt;"float"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const qMin = unpackRow(fi, row);
+	const qMax = unpackRow(fi.add(2), row);
+	const empty = qMin.equal(uint(15)).and(qMax.equal(uint(0)));
+	return select(empty, vec2(1, 0), vec2(float(qMin).div(32), float(qMax).add(17).div(32)));
+};
+const unite = (a: THREE.Node&lt;"vec2"&gt;, b: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; vec2(min(a.x, b.x), max(a.y, b.y));
+
+// Roll = rotation of a frame's image around the view axis relative to the camera quad, measured in the
+// camera plane (yaw between frames is not roll: the virtual projection only foreshortens it, which shrinks).
+// Two bounds that are both conservative, intersected:
+//  - rows: this row (plus its neighbours once there is any roll), widened by 0.5*sin(roll);
+//    dropped beyond ~14 deg, where content can come from further rows;
+//  - circle: chord of the circle that holds the frame's whole silhouette (RADIUS), valid for any roll.
+const rowLo = rowF.div(8).sub(0.5);
+const rowHi = rowF.add(1).div(8).sub(0.5);
+const rowDist = max(float(0), max(rowLo, rowHi.negate())); // center -&gt; nearest point of the row band
+const rowBounds = (ij: THREE.Node&lt;"vec2"&gt;, rk: THREE.Node&lt;"vec3"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const fid = int(ij.y).mul(GRID).add(int(ij.x));
+	const fi = fid.mul(4);
+	const rkC = normalize(rk.sub(d3.mul(dot(rk, d3))).add(rightC.mul(0.0001)));
+	const sinRoll = TSL.sqrt(max(float(1).sub(dot(rkC, rightC).mul(dot(rkC, rightC))), 0.0));
+	const own = packedRow(fi, rowF);
+	const near = unite(own, unite(packedRow(fi, max(rowF.sub(1), 0.0)), packedRow(fi, min(rowF.add(1), 7.0))));
+	const rowsSet = select(sinRoll.greaterThan(0.01), near, own);
+	const grow = sinRoll.mul(0.5);
+	const rowsWide = select(rowsSet.x.greaterThan(rowsSet.y), rowsSet, vec2(rowsSet.x.sub(grow), rowsSet.y.add(grow)));
+	const rows = select(sinRoll.greaterThan(0.24), vec2(0, 1), rowsWide);
+	const R = float(RADIUS.element(fid) as unknown as THREE.Node&lt;"float"&gt;);
+	const half = TSL.sqrt(max(R.mul(R).sub(rowDist.mul(rowDist)), 0.0));
+	const circle = select(R.greaterThan(rowDist), vec2(float(0.5).sub(half), float(0.5).add(half)), vec2(1, 0));
+	return vec2(max(rows.x, circle.x), min(rows.y, circle.y));
+};
+const bA = rowBounds(ijA, rA), bB = rowBounds(ijB, rB), bC = rowBounds(ijC, rC);
+const uMin = min(bA.x, min(bB.x, bC.x)).sub(MARGIN);
+const uMax = max(bA.y, max(bB.y, bC.y)).add(MARGIN);
+const rowEmpty = uMin.greaterThan(uMax);
+const xCut = select(rowEmpty, float(0.5), clamp(mix(uMin, uMax, side), 0.0, 1.0));
+const xs = mix(side, xCut, cutout.mul(float(1).sub(noCut)));
+
+const P = rightC.mul(xs.mul(2).sub(1).mul(radius)).add(upC.mul(ys.mul(2).sub(1).mul(radius)));
+
+// --- virtual frame projection: where P lands in each frame's image ----------------------------
+const frameUV = (fk: THREE.Node&lt;"vec3"&gt;, rk: THREE.Node&lt;"vec3"&gt;, uk: THREE.Node&lt;"vec3"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const t = dot(P, fk).div(max(dot(d3, fk), 0.05));
+	const Pk = P.sub(d3.mul(t));
+	return vec2(dot(Pk, rk), dot(Pk, uk)).div(radius.mul(2)).add(0.5);
+};
+const uvA = vertexStage(frameUV(fA, rA, uA));
+const uvB = vertexStage(frameUV(fB, rB, uB));
+const uvC = vertexStage(frameUV(fC, rC, uC));
+const cellA = vertexStage(ijA), cellB = vertexStage(ijB), cellC = vertexStage(ijC);
+const wv = vertexStage(w);
+
+// --- fragment: sample 3 frames, blend ------------------------------------------------------
+const inside = (q: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"float"&gt; =&gt;
+	step(0.0, q.x).mul(step(q.x, 1.0)).mul(step(0.0, q.y)).mul(step(q.y, 1.0));
+const atlas = (cell: THREE.Node&lt;"vec2"&gt;, q: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec2"&gt; =&gt;
+	cell.add(clamp(q, 0.002, 0.998)).div(GRID);
+
+const cA = albedo.sample(atlas(cellA, uvA)), cB = albedo.sample(atlas(cellB, uvB)), cC = albedo.sample(atlas(cellC, uvC));
+const aA = cA.a.mul(inside(uvA)).mul(wv.x);
+const aB = cB.a.mul(inside(uvB)).mul(wv.y);
+const aC = cC.a.mul(inside(uvC)).mul(wv.z);
+const alpha = aA.add(aB).add(aC);
+const inv = float(1).div(max(alpha, 0.0001));
+const rgb = cA.rgb.mul(aA).add(cB.rgb.mul(aB)).add(cC.rgb.mul(aC)).mul(inv);
+
+const nA = normalDepth.sample(atlas(cellA, uvA)).rgb.mul(2).sub(1);
+const nB = normalDepth.sample(atlas(cellB, uvB)).rgb.mul(2).sub(1);
+const nC = normalDepth.sample(atlas(cellC, uvC)).rgb.mul(2).sub(1);
+const nObj = normalize(nA.mul(aA).add(nB.mul(aB)).add(nC.mul(aC)).add(vec3(0, 0.0001, 0)));
+const nView = normalize(cameraViewMatrix.mul(vec4(modelNormalMatrix.mul(nObj), 0)).xyz);
+
+output = {
+	positionNode: P,
+	colorNode: vec4(rgb, alpha),
+	normalNode: nView,
+};</pre></div>
+</details>
+
+<details class="code-full">
+<summary>Full shader · ImpostorStripsParallax (TSL material shader)</summary>
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">ImpostorStripsParallax</span></div><pre data-lang="ts">// Octahedral impostor with 3-frame blending, an 8-row cutout and depth parallax correction.
+// Same as ImpostorStrips, except where each frame is sampled:
+//  - the ray to each quad vertex comes from the camera position (dv), not the direction to the center (d3),
+//    so the frame lookup follows the perspective of the real camera;
+//  - the surface is not assumed to lie on the frame plane through the center: the baked depth
+//    (normalDepth.a, 0.5 = that plane) moves the sample along that ray to where the surface really is,
+//    so the 3 blended frames show the same point.
+// Atlas: 8x8 hemi-octahedral frames (baked in Blender, Z-up), frame (i,j) at uv cell (i/8, j/8), j=0 at the bottom.
+// Per frame: uint2 = (8 x minX, 8 x maxX), 4 bits each, step 1/32, maxX stored as q-17.
+// Here each uint is split into two 16-bit halves: [minLo, minHi, maxLo, maxHi] per frame.
+// Mesh: 8 strips x 4 verts; uv.x = side (0 left, 1 right; +2 = full-quad comparison mesh), uv.y = row*2 + top.
+// Blending (Shaderbits): the 3 grid frames around the view direction, weights from the grid triangle,
+// each frame sampled through a virtual projection of the camera-facing quad onto that frame's plane.
+// Strips: union over the 3 frames of (row bounds widened by roll) ∩ (silhouette circle chord).
+// Uniforms: albedo, normalDepth (texture, depth dilated into empty texels), radius, cutout (0..1),
+// blend (0 = nearest frame, 1 = 3-frame blend).
+const {
+	float, int, uint, vec2, vec3, vec4, uv, uniformArray,
+	cameraPosition, modelWorldMatrixInverse, modelNormalMatrix, cameraViewMatrix,
+	normalize, abs, max, min, clamp, round, floor, cross, dot, select, vertexStage, mix, step, dFdx, dFdy,
+} = TSL;
+
+const GRID = 8;
+const G1 = GRID - 1;
+const MARGIN = 1 / 32;
+const BOUNDS = uniformArray([/* 256 numbers: "packed" split into 16-bit halves */], "float");
+// per frame: radius of the circle around the frame center that holds every opaque pixel (frame-uv units)
+const RADIUS = uniformArray([/* 64 numbers: "silhouette" */], "float");
+
+const radius = float(uniforms.radius);
+const cutout = float(uniforms.cutout);
+const blendOn = float(uniforms.blend).greaterThan(0.5);
+const albedo = uniforms.albedo as THREE.TextureNode;
+const normalDepth = uniforms.normalDepth as THREE.TextureNode;
+const Y = vec3(0, 1, 0);
+
+// --- view direction in object space -&gt; hemi-octahedral grid -------------------------------
+const d3 = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz);
+// three (Y-up) -&gt; Blender (Z-up): bx = x, by = -z, bz = y; below the horizon clamps to it
+const db = vec3(d3.x, d3.z.negate(), max(d3.y, 0.0));
+const p = db.xy.div(abs(db.x).add(abs(db.y)).add(db.z));
+const grid = vec2(p.x.add(p.y), p.x.sub(p.y)).mul(0.5).add(0.5).mul(G1);
+
+// 3 frames of the grid triangle containing the view, and their weights
+const base = clamp(floor(grid), 0.0, float(G1 - 1));
+const f = clamp(grid.sub(base), 0.0, 1.0);
+const offB = select(f.x.greaterThan(f.y), vec2(1, 0), vec2(0, 1));
+const nearest = clamp(round(grid), 0.0, float(G1));
+const ijA = select(blendOn, base, nearest);
+const ijB = select(blendOn, base.add(offB), nearest);
+const ijC = select(blendOn, base.add(vec2(1, 1)), nearest);
+const w = select(
+	blendOn,
+	vec3(float(1).sub(max(f.x, f.y)), abs(f.x.sub(f.y)), min(f.x, f.y)),
+	vec3(1, 0, 0),
+);
+
+// frame direction (decode, Blender -&gt; three) and the basis the frame was rendered with
+const frameDir = (ij: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec3"&gt; =&gt; {
+	const e = ij.div(G1).mul(2).sub(1);
+	const fp = vec2(e.x.add(e.y).mul(0.5), e.x.sub(e.y).mul(0.5));
+	const fb = normalize(vec3(fp.x, fp.y, float(1).sub(abs(fp.x)).sub(abs(fp.y))));
+	return vec3(fb.x, fb.z, fb.y.negate());
+};
+const fA = frameDir(ijA), fB = frameDir(ijB), fC = frameDir(ijC);
+const rA = normalize(cross(Y, fA)), rB = normalize(cross(Y, fB)), rC = normalize(cross(Y, fC));
+const uA = cross(fA, rA), uB = cross(fB, rB), uC = cross(fC, rC);
+
+// camera-facing quad basis (tiny x nudge keeps it defined straight from above)
+const rightC = normalize(cross(Y, d3.add(vec3(0.0001, 0, 0))));
+const upC = cross(d3, rightC);
+
+// --- strip bounds: union over the 3 frames --------------------------------------------------
+// uv.x &gt;= 2 marks the full-quad comparison mesh (same 8 strips, never cut)
+const noCut = step(1.5, uv().x);
+const side = uv().x.sub(noCut.mul(2));
+const rowF = floor(uv().y.mul(0.5));
+const top = uv().y.sub(rowF.mul(2));
+const ys = rowF.add(top).div(8);
+
+// 4-bit value of row `row` from the packed uint at BOUNDS[base4], BOUNDS[base4 + 1]
+const unpackRow = (base4: THREE.Node&lt;"int"&gt;, row: THREE.Node&lt;"float"&gt;): THREE.Node&lt;"uint"&gt; =&gt; {
+	const lo = uint(BOUNDS.element(base4) as unknown as THREE.Node&lt;"float"&gt;);
+	const hi = uint(BOUNDS.element(base4.add(1)) as unknown as THREE.Node&lt;"float"&gt;);
+	return lo.bitOr(hi.shiftLeft(uint(16))).shiftRight(uint(row).mul(uint(4))).bitAnd(uint(15));
+};
+// (xMin, xMax) of one row of one frame; an empty row gives (1, 0), the neutral element of the union
+const packedRow = (fi: THREE.Node&lt;"int"&gt;, row: THREE.Node&lt;"float"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const qMin = unpackRow(fi, row);
+	const qMax = unpackRow(fi.add(2), row);
+	const empty = qMin.equal(uint(15)).and(qMax.equal(uint(0)));
+	return select(empty, vec2(1, 0), vec2(float(qMin).div(32), float(qMax).add(17).div(32)));
+};
+const unite = (a: THREE.Node&lt;"vec2"&gt;, b: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; vec2(min(a.x, b.x), max(a.y, b.y));
+
+// Roll = rotation of a frame's image around the view axis relative to the camera quad, measured in the
+// camera plane (yaw between frames is not roll: the virtual projection only foreshortens it, which shrinks).
+// Two bounds that are both conservative, intersected:
+//  - rows: this row (plus its neighbours once there is any roll), widened by 0.5*sin(roll);
+//    dropped beyond ~14 deg, where content can come from further rows;
+//  - circle: chord of the circle that holds the frame's whole silhouette (RADIUS), valid for any roll.
+const rowLo = rowF.div(8).sub(0.5);
+const rowHi = rowF.add(1).div(8).sub(0.5);
+const rowDist = max(float(0), max(rowLo, rowHi.negate())); // center -&gt; nearest point of the row band
+const rowBounds = (ij: THREE.Node&lt;"vec2"&gt;, rk: THREE.Node&lt;"vec3"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const fid = int(ij.y).mul(GRID).add(int(ij.x));
+	const fi = fid.mul(4);
+	const rkC = normalize(rk.sub(d3.mul(dot(rk, d3))).add(rightC.mul(0.0001)));
+	const sinRoll = TSL.sqrt(max(float(1).sub(dot(rkC, rightC).mul(dot(rkC, rightC))), 0.0));
+	const own = packedRow(fi, rowF);
+	const near = unite(own, unite(packedRow(fi, max(rowF.sub(1), 0.0)), packedRow(fi, min(rowF.add(1), 7.0))));
+	const rowsSet = select(sinRoll.greaterThan(0.01), near, own);
+	const grow = sinRoll.mul(0.5);
+	const rowsWide = select(rowsSet.x.greaterThan(rowsSet.y), rowsSet, vec2(rowsSet.x.sub(grow), rowsSet.y.add(grow)));
+	const rows = select(sinRoll.greaterThan(0.24), vec2(0, 1), rowsWide);
+	const R = float(RADIUS.element(fid) as unknown as THREE.Node&lt;"float"&gt;);
+	const half = TSL.sqrt(max(R.mul(R).sub(rowDist.mul(rowDist)), 0.0));
+	const circle = select(R.greaterThan(rowDist), vec2(float(0.5).sub(half), float(0.5).add(half)), vec2(1, 0));
+	return vec2(max(rows.x, circle.x), min(rows.y, circle.y));
+};
+const bA = rowBounds(ijA, rA), bB = rowBounds(ijB, rB), bC = rowBounds(ijC, rC);
+const uMin = min(bA.x, min(bB.x, bC.x)).sub(MARGIN);
+const uMax = max(bA.y, max(bB.y, bC.y)).add(MARGIN);
+const rowEmpty = uMin.greaterThan(uMax);
+const xCut = select(rowEmpty, float(0.5), clamp(mix(uMin, uMax, side), 0.0, 1.0));
+const xs = mix(side, xCut, cutout.mul(float(1).sub(noCut)));
+
+const P = rightC.mul(xs.mul(2).sub(1).mul(radius)).add(upC.mul(ys.mul(2).sub(1).mul(radius)));
+// The quad point per fragment: P is linear over each triangle, so its varying is exact.
+const Pf = vertexStage(P);
+// From that point toward the camera (object space), per fragment. uv0 and the parallax offset depend on it
+// non-linearly; computed per vertex and interpolated, they would not meet at the borders between strips of
+// different widths (a step across the trunk).
+const dv = normalize(modelWorldMatrixInverse.mul(vec4(cameraPosition, 1)).xyz.sub(Pf));
+
+// --- virtual frame projection: where P lands in each frame's image ----------------------------
+const frameUV = (fk: THREE.Node&lt;"vec3"&gt;, rk: THREE.Node&lt;"vec3"&gt;, uk: THREE.Node&lt;"vec3"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const t = dot(Pf, fk).div(max(dot(dv, fk), 0.05));
+	const Pk = Pf.sub(dv.mul(t));
+	return vec2(dot(Pk, rk), dot(Pk, uk)).div(radius.mul(2)).add(0.5);
+};
+const cellA = vertexStage(ijA), cellB = vertexStage(ijB), cellC = vertexStage(ijC);
+const wv = vertexStage(w);
+// Fragment-side frame bases come from the cell varyings, not from ijA/ijB/ijC: rebuilt in the fragment
+// stage, the nearest-frame branch (blend = 0) evaluated to cell (0, 0) there, so every frame was projected
+// with the wrong plane while the texture came from the right cell.
+const fAf = frameDir(cellA), fBf = frameDir(cellB), fCf = frameDir(cellC);
+const rAf = normalize(cross(Y, fAf)), rBf = normalize(cross(Y, fBf)), rCf = normalize(cross(Y, fCf));
+const uAf = cross(fAf, rAf), uBf = cross(fBf, rBf), uCf = cross(fCf, rCf);
+const uvA = frameUV(fAf, rAf, uAf);
+const uvB = frameUV(fBf, rBf, uBf);
+const uvC = frameUV(fCf, rCf, uCf);
+
+// --- depth parallax --------------------------------------------------------------------------
+// A surface point at height h above frame k's plane (along fk) is hit by the view ray at
+//   uv = uv0 + off_k * h / (2R),  off_k = (dv.rk, dv.uk) / (dv.fk)
+// and the bake stores depth = 0.5 - h / (2R) (camera at 2R, ortho range 2R), so h / (2R) = 0.5 - depth.
+// One step: depth is read at uv0 (the flat-plane guess), then the frame is sampled at the shifted uv.
+// Empty texels hold the depth of the nearest surface (dilated in the bake), so the shift stays smooth there.
+const parallaxOffset = (fk: THREE.Node&lt;"vec3"&gt;, rk: THREE.Node&lt;"vec3"&gt;, uk: THREE.Node&lt;"vec3"&gt;): THREE.Node&lt;"vec2"&gt; =&gt;
+	vec2(dot(dv, rk), dot(dv, uk)).div(max(dot(dv, fk), 0.05));
+const pxA = parallaxOffset(fAf, rAf, uAf);
+const pxB = parallaxOffset(fBf, rBf, uBf);
+const pxC = parallaxOffset(fCf, rCf, uCf);
+
+// --- fragment: sample 3 frames, blend ------------------------------------------------------
+const inside = (q: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"float"&gt; =&gt;
+	step(0.0, q.x).mul(step(q.x, 1.0)).mul(step(0.0, q.y)).mul(step(q.y, 1.0));
+const atlas = (cell: THREE.Node&lt;"vec2"&gt;, q: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec2"&gt; =&gt;
+	cell.add(clamp(q, 0.002, 0.998)).div(GRID);
+
+// Mip level from the unshifted uv: the shift jumps at depth edges and would pick a blurry mip there.
+const gxA = dFdx(uvA).div(GRID), gyA = dFdy(uvA).div(GRID);
+const gxB = dFdx(uvB).div(GRID), gyB = dFdy(uvB).div(GRID);
+const gxC = dFdx(uvC).div(GRID), gyC = dFdy(uvC).div(GRID);
+
+const shifted = (cell: THREE.Node&lt;"vec2"&gt;, q0: THREE.Node&lt;"vec2"&gt;, off: THREE.Node&lt;"vec2"&gt;, gx: THREE.Node&lt;"vec2"&gt;, gy: THREE.Node&lt;"vec2"&gt;): THREE.Node&lt;"vec2"&gt; =&gt; {
+	const depth = normalDepth.sample(atlas(cell, q0)).grad(gx, gy).a;
+	return q0.add(off.mul(float(0.5).sub(depth)));
+};
+const qA = shifted(cellA, uvA, pxA, gxA, gyA);
+const qB = shifted(cellB, uvB, pxB, gxB, gyB);
+const qC = shifted(cellC, uvC, pxC, gxC, gyC);
+
+const cA = albedo.sample(atlas(cellA, qA)).grad(gxA, gyA);
+const cB = albedo.sample(atlas(cellB, qB)).grad(gxB, gyB);
+const cC = albedo.sample(atlas(cellC, qC)).grad(gxC, gyC);
+const aA = cA.a.mul(inside(qA)).mul(wv.x);
+const aB = cB.a.mul(inside(qB)).mul(wv.y);
+const aC = cC.a.mul(inside(qC)).mul(wv.z);
+const alpha = aA.add(aB).add(aC);
+const inv = float(1).div(max(alpha, 0.0001));
+const rgb = cA.rgb.mul(aA).add(cB.rgb.mul(aB)).add(cC.rgb.mul(aC)).mul(inv);
+
+const nA = normalDepth.sample(atlas(cellA, qA)).grad(gxA, gyA).rgb.mul(2).sub(1);
+const nB = normalDepth.sample(atlas(cellB, qB)).grad(gxB, gyB).rgb.mul(2).sub(1);
+const nC = normalDepth.sample(atlas(cellC, qC)).grad(gxC, gyC).rgb.mul(2).sub(1);
+const nObj = normalize(nA.mul(aA).add(nB.mul(aB)).add(nC.mul(aC)).add(vec3(0, 0.0001, 0)));
+const nView = normalize(cameraViewMatrix.mul(vec4(modelNormalMatrix.mul(nObj), 0)).xyz);
+
+output = {
+	positionNode: P,
+	colorNode: vec4(rgb, alpha),
+	normalNode: nView,
+};</pre></div>
+</details>
+
+<h2>第三部分：准备资产</h2>
+
+<p>任何网格都可使用。以下步骤来自同一个 Blender 脚本 bake_impostor.py，本部分末尾附完整版本。在 Blender 的脚本工作区运行，场景中放好模型，脚本输出两张图集与 JSON。测试树为 Quaternius 的 Stylized Nature MegaKit 中的 CommonTree_1（CC0）。</p>
+
+<h3>A. 捕获球</h3>
+<p>所有64帧必须保持相同比例，因此相机取景围绕球体，而不是各视角下的包围盒。中心取包围盒中心，半径取到最远顶点的距离。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">Python · Blender</span><span class="code-file">bake_impostor.py</span></div><pre data-lang="python">corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+center = sum(corners, Vector()) / 8
+radius = max((obj.matrix_world @ v.co - center).length for v in obj.data.vertices)</pre></div>
+
+<h3>B. 64个相机位置</h3>
+<p>一个宽2R的正交相机依次移动到64个方向。使用与着色器一致的公式显式设置坐标轴（right = up × dir，up = dir × right），否则图像旋转方向可能与着色器不符。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">Python · Blender</span><span class="code-file">bake_impostor.py</span></div><pre data-lang="python">cam.data.type = "ORTHO"
+cam.data.ortho_scale = 2 * radius
+
+def frame_dir(i, j):                          # same as frameDirection(), but z up
+    ex, ey = i / (N - 1) * 2 - 1, j / (N - 1) * 2 - 1
+    px, py = (ex + ey) * 0.5, (ex - ey) * 0.5
+    return Vector((px, py, 1 - abs(px) - abs(py))).normalized()
+
+def place_camera(d):
+    right = Vector((0, 0, 1)).cross(d).normalized()
+    up = d.cross(right)
+    m = Matrix((right, up, d)).transposed().to_4x4()
+    m.translation = center + d * radius * 2
+    cam.matrix_world = m</pre></div>
+
+<h3>C. 渲染通道</h3>
+<p>颜色不能包含光照，因为替身在运行时受光。EEVEE 的 Diffuse Color 通道提供该颜色，Normal 通道提供世界法线，Depth 通道提供相机距离，透明背景提供覆盖率。合成器 File Output 节点为64次渲染分别保存 EXR。金属没有漫反射颜色，因此烘焙时脚本将对象材质的 Metallic 设为0，结束后恢复；仅渲染目标对象。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">Python · Blender</span><span class="code-file">bake_impostor.py</span></div><pre data-lang="python">scene.render.film_transparent = True
+scene.render.resolution_x = scene.render.resolution_y = SIZE      # 256
+layer.use_pass_diffuse_color = True
+layer.use_pass_normal = True
+layer.use_pass_z = True
+
+out = ng.nodes.new("CompositorNodeOutputFile")
+out.format.media_type = "IMAGE"
+out.format.file_format = "OPEN_EXR"
+for name, (socket, src) in {"albedo": ("RGBA", "Diffuse Color"), "normal": ("VECTOR", "Normal"),
+                            "depth": ("FLOAT", "Depth"), "alpha": ("FLOAT", "Alpha")}.items():
+    out.file_output_items.new(socket, name)
+    ng.links.new(rl.outputs[src], out.inputs[name])
+
+for j in range(N):
+    for i in range(N):
+        place_camera(frame_dir(i, j))
+        out.file_name = f"f_{j}_{i}_"
+        bpy.ops.render.render(write_still=False)</pre></div>
+
+<h3>D. 图集</h3>
+<p>将每次渲染放入对应单元，同时进行以下修正：</p>
+<ul>
+<li>Diffuse Color 通道边缘已乘覆盖率，需要除以 Alpha；</li>
+<li>将边缘颜色扩张到透明像素中，否则过滤会混入黑色，使轮廓出现暗边；</li>
+<li>将法线从 Blender 的Z轴向上转换为 three.js 的Y轴向上：(x, y, z) → (x, z, −y)；</li>
+<li>深度存储为 (Z - R) / 2R，并用最近表面的深度填充空白纹素及误取背景距离的柔边纹素（步骤8会在轮廓旁读取深度）。</li>
+</ul>
+
+<div class="code"><div class="code-head"><span class="code-lang">Python · Blender (NumPy)</span><span class="code-file">bake_impostor.py</span></div><pre data-lang="python">rgb = np.where(A[..., None] &gt; 1e-3, C / np.maximum(A[..., None], 1e-3), 0)   # un-premultiply
+n = np.stack([Nrm[..., 0], Nrm[..., 2], -Nrm[..., 1]], -1)                    # z up -&gt; y up
+n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-4)
+
+solid = A &gt; 0.5
+depth = fill_depth(depth, solid &amp; (depth &lt; 0.999))                            # for step 8
+albedo_atlas[cell] = np.concatenate([to_srgb(dilate(rgb, solid)), A[..., None]], -1)
+normal_atlas[cell] = np.concatenate([dilate(n * 0.5 + 0.5, solid), depth[..., None]], -1)</pre></div>
+
+<h3>E. 条带边界与 JSON</h3>
+<p>逐图逐行寻找覆盖率大于0.3的首尾列，阈值略低于运行时透明度测试以保住柔边。左边界向下取整、右边界向上取整，确保条带不会太窄。同时保存包住整个轮廓的圆半径，供第四部分使用。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">Python · Blender (NumPy)</span><span class="code-file">bake_impostor.py</span></div><pre data-lang="python">for row in range(8):                                     # row 0 = bottom
+    band = a[row * SIZE // 8:(row + 1) * SIZE // 8]
+    cols = np.where((band &gt; EDGE_ALPHA).any(0))[0]
+    if len(cols) == 0:
+        qmin, qmax = 15, 0                               # empty-row marker
+    else:
+        qmin = int(np.clip(np.floor(cols[0] / SIZE * 32), 0, 15))
+        qmax = int(np.clip(np.ceil((cols[-1] + 1) / SIZE * 32), 17, 32)) - 17
+        if qmin == 15 and qmax == 0:
+            qmin = 14                                    # a real strip that looks like the marker
+    packed_min |= qmin &lt;&lt; (row * 4)
+    packed_max |= qmax &lt;&lt; (row * 4)</pre></div>
+
+<h3>F. 压缩</h3>
+<p>将 PNG 图集转为无损 WebP。有损压缩会改变法线与覆盖率，影响轮廓。exact 保留完全透明纹素的颜色，否则编码器会丢弃它们，浪费步骤D刻意做的扩张。</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">Shell</span><span class="code-file">terminal</span></div><pre data-lang="shell">magick impostor_albedo_alpha.png -define webp:lossless=true -define webp:exact=true impostor_albedo_alpha.webp
+magick impostor_normal_depth.png -define webp:lossless=true -define webp:exact=true impostor_normal_depth.webp</pre></div>
+
+<details class="code-full">
+<summary>Full script · bake_impostor.py (Blender 5)</summary>
+<div class="code"><div class="code-head"><span class="code-lang">Python · Blender</span><span class="code-file">bake_impostor.py</span></div><pre data-lang="python"># Bake an 8x8 hemi-octahedral impostor from one mesh object (Blender 5.x).
+# Run from the Scripting workspace with the model in the scene. Writes to OUT_DIR:
+#   impostor_albedo_alpha.png   RGB albedo (sRGB, no lighting), A coverage
+#   impostor_normal_depth.png   RGB world normal (three.js y-up, n*0.5+0.5), A depth (filled into empty texels)
+#   impostor_data.json          grid, radius, center, packed strip bounds, silhouette radii
+import json
+import os
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+OBJECT = "CommonTree_1"   # mesh to bake
+N = 8                     # frames per side of the atlas (N x N views)
+SIZE = 256                # pixels per frame
+OUT_DIR = "/tmp/impostor"
+EDGE_ALPHA = 0.3          # alpha that counts as "inside" for the strip bounds
+
+scene = bpy.context.scene
+obj = bpy.data.objects[OBJECT]
+frames_dir = os.path.join(OUT_DIR, "frames")
+os.makedirs(frames_dir, exist_ok=True)
+
+# --- 1. capture sphere: same scale in every frame --------------------------------------------
+corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+center = sum(corners, Vector()) / 8
+radius = max((obj.matrix_world @ v.co - center).length for v in obj.data.vertices)
+
+# --- 2. orthographic camera and the 64 view directions ---------------------------------------
+cam = bpy.data.objects.get("ImpostorCam")
+if cam is None:
+    cam = bpy.data.objects.new("ImpostorCam", bpy.data.cameras.new("ImpostorCam"))
+    scene.collection.objects.link(cam)
+cam.data.type = "ORTHO"
+cam.data.ortho_scale = 2 * radius
+cam.data.clip_start = 0.01
+cam.data.clip_end = 4 * radius
+scene.camera = cam
+
+
+def frame_dir(i, j):
+    """Hemi-octahedral decode of grid point (i, j) into a unit direction (Blender, z up)."""
+    ex, ey = i / (N - 1) * 2 - 1, j / (N - 1) * 2 - 1
+    px, py = (ex + ey) * 0.5, (ex - ey) * 0.5
+    return Vector((px, py, 1 - abs(px) - abs(py))).normalized()
+
+
+def place_camera(d):
+    """Camera at center + 2R*d looking at the center; right = z x d, up = d x right."""
+    right = Vector((0, 0, 1)).cross(d).normalized()
+    up = d.cross(right)
+    m = Matrix((right, up, d)).transposed().to_4x4()
+    m.translation = center + d * radius * 2
+    cam.matrix_world = m
+
+
+# --- 3. render passes written by the compositor ----------------------------------------------
+scene.render.engine = "BLENDER_EEVEE"
+scene.eevee.taa_render_samples = 64
+scene.render.film_transparent = True
+scene.render.resolution_x = scene.render.resolution_y = SIZE
+scene.render.resolution_percentage = 100
+layer = scene.view_layers[0]
+layer.use_pass_diffuse_color = True   # base color without lighting
+layer.use_pass_normal = True          # world-space normal
+layer.use_pass_z = True               # camera depth
+
+ng = bpy.data.node_groups.get("ImpostorBake") or bpy.data.node_groups.new("ImpostorBake", "CompositorNodeTree")
+ng.nodes.clear()
+for item in list(ng.interface.items_tree):
+    ng.interface.remove(item)
+rl = ng.nodes.new("CompositorNodeRLayers")
+rl.scene = scene
+out = ng.nodes.new("CompositorNodeOutputFile")
+out.format.media_type = "IMAGE"
+out.format.file_format = "OPEN_EXR"
+out.format.color_depth = "32"
+out.directory = frames_dir + "/"
+for name, (socket, src) in {"albedo": ("RGBA", "Diffuse Color"), "normal": ("VECTOR", "Normal"),
+                            "depth": ("FLOAT", "Depth"), "alpha": ("FLOAT", "Alpha")}.items():
+    out.file_output_items.new(socket, name)
+    ng.links.new(rl.outputs[src], out.inputs[name])
+ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+ng.links.new(rl.outputs["Image"], ng.nodes.new("NodeGroupOutput").inputs[0])
+scene.compositing_node_group = ng
+
+# Only the baked mesh renders. Metals have no diffuse colour (the Diffuse Color pass is black for
+# metallic = 1), so for the bake every Principled BSDF of the object is made dielectric; both are restored.
+hidden = {o: o.hide_render for o in scene.objects if o.type == "MESH"}
+for o in hidden:
+    o.hide_render = o is not obj
+metallic = []
+for mat in {m for m in obj.data.materials if m and m.use_nodes}:
+    for node in mat.node_tree.nodes:
+        if node.type != "BSDF_PRINCIPLED":
+            continue
+        socket = node.inputs["Metallic"]
+        metallic.append((mat, socket, [link.from_socket for link in socket.links], socket.default_value))
+        for link in list(socket.links):
+            mat.node_tree.links.remove(link)
+        socket.default_value = 0.0
+
+try:
+    for j in range(N):
+        for i in range(N):
+            place_camera(frame_dir(i, j))
+            out.file_name = f"f_{j}_{i}_"   # -&gt; f_{j}_{i}_albedo.exr, ..._normal.exr, ...
+            bpy.ops.render.render(write_still=False)
+finally:
+    for o, value in hidden.items():
+        o.hide_render = value
+    for mat, socket, sources, value in metallic:
+        socket.default_value = value
+        for src in sources:
+            mat.node_tree.links.new(src, socket)
+
+
+# --- 4. assemble the atlases -------------------------------------------------------------------
+def load_exr(path):
+    img = bpy.data.images.load(path, check_existing=False)
+    px = np.empty(len(img.pixels), dtype=np.float32)
+    img.pixels.foreach_get(px)
+    px = px.reshape(img.size[1], img.size[0], img.channels)   # row 0 = bottom
+    bpy.data.images.remove(img)
+    return px
+
+
+def dilate(rgb, solid, iterations=16):
+    """Push colors of solid texels into empty ones (no dark fringe under filtering)."""
+    rgb, solid = rgb.copy(), solid.copy()
+    for _ in range(iterations):
+        acc = np.zeros_like(rgb)
+        cnt = np.zeros(solid.shape, np.float32)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            acc += np.roll(rgb * solid[..., None], (dy, dx), (0, 1))
+            cnt += np.roll(solid.astype(np.float32), (dy, dx), (0, 1))
+        grow = ~solid &amp; (cnt &gt; 0)
+        rgb[grow] = acc[grow] / cnt[grow][:, None]
+        solid |= grow
+    return rgb
+
+
+def fill_depth(depth, valid):
+    """Spread the depth of valid texels into the rest of the frame, nearest first. The parallax step reads
+    depth next to the outline; an empty texel must give the nearby surface, not the far end of the range."""
+    depth, valid = depth.copy(), valid.copy()
+    while valid.any() and not valid.all():
+        acc = np.zeros_like(depth)
+        cnt = np.zeros_like(depth)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):   # 4 neighbours, no wrap-around
+            src = (slice(max(-dy, 0), depth.shape[0] - max(dy, 0)), slice(max(-dx, 0), depth.shape[1] - max(dx, 0)))
+            dst = (slice(max(dy, 0), depth.shape[0] - max(-dy, 0)), slice(max(dx, 0), depth.shape[1] - max(-dx, 0)))
+            acc[dst] += depth[src] * valid[src]
+            cnt[dst] += valid[src]
+        grow = ~valid &amp; (cnt &gt; 0)
+        depth[grow] = acc[grow] / cnt[grow]
+        valid |= grow
+    return depth
+
+
+def to_srgb(x):
+    x = np.clip(x, 0, 1)
+    return np.where(x &lt;= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1 / 2.4) - 0.055)
+
+
+W = N * SIZE
+albedo_atlas = np.zeros((W, W, 4), np.float32)
+normal_atlas = np.zeros((W, W, 4), np.float32)
+alpha_atlas = np.zeros((W, W), np.float32)
+
+for j in range(N):
+    for i in range(N):
+        f = os.path.join(frames_dir, f"f_{j}_{i}_")
+        A = load_exr(f + "alpha.exr")[..., 0]
+        C = load_exr(f + "albedo.exr")[..., :3]
+        Nrm = load_exr(f + "normal.exr")[..., :3]
+        Z = load_exr(f + "depth.exr")[..., 0]
+
+        rgb = np.where(A[..., None] &gt; 1e-3, C / np.maximum(A[..., None], 1e-3), 0)   # pass is premultiplied
+        n = np.stack([Nrm[..., 0], Nrm[..., 2], -Nrm[..., 1]], -1)                    # z-up -&gt; y-up
+        n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-4)
+        depth = np.clip(np.where(Z &lt; 1e9, (Z - radius) / (2 * radius), 1.0), 0, 1)
+
+        solid = A &gt; 0.5
+        cell = (slice(j * SIZE, (j + 1) * SIZE), slice(i * SIZE, (i + 1) * SIZE))
+        albedo_atlas[cell] = np.concatenate([to_srgb(dilate(rgb, solid)), A[..., None]], -1)
+        # soft edge texels can get the background Z: only solid texels with a real depth are kept
+        depth = fill_depth(depth, solid &amp; (depth &lt; 0.999))
+        normal_atlas[cell] = np.concatenate([dilate(n * 0.5 + 0.5, solid), depth[..., None]], -1)
+        alpha_atlas[cell] = A
+
+
+def save_png(name, rgba):
+    img = bpy.data.images.new(name, W, W, alpha=True, float_buffer=False)
+    img.colorspace_settings.name = "Non-Color"   # values are already encoded
+    img.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
+    img.filepath_raw = os.path.join(OUT_DIR, name + ".png")
+    img.file_format = "PNG"
+    img.save()
+    bpy.data.images.remove(img)
+
+
+save_png("impostor_albedo_alpha", albedo_atlas)
+save_png("impostor_normal_depth", normal_atlas)
+
+# --- 5. strip bounds (8 rows x 2 edges x 4 bits) and silhouette radius per frame ------------------
+yy, xx = np.mgrid[0:SIZE, 0:SIZE]
+dist_from_center = np.hypot((xx + 0.5) / SIZE - 0.5, (yy + 0.5) / SIZE - 0.5)
+packed, silhouette = [], []
+for j in range(N):
+    for i in range(N):
+        a = alpha_atlas[j * SIZE:(j + 1) * SIZE, i * SIZE:(i + 1) * SIZE]
+        packed_min = packed_max = 0
+        for row in range(8):                                     # row 0 = bottom of the frame
+            band = a[row * SIZE // 8:(row + 1) * SIZE // 8]
+            cols = np.where((band &gt; EDGE_ALPHA).any(0))[0]
+            if len(cols) == 0:
+                qmin, qmax = 15, 0                               # empty-row marker
+            else:
+                qmin = int(np.clip(np.floor(cols[0] / SIZE * 32), 0, 15))                # left edge in [0, 15/32]
+                qmax = int(np.clip(np.ceil((cols[-1] + 1) / SIZE * 32), 17, 32)) - 17    # right edge in [17/32, 1]
+                if qmin == 15 and qmax == 0:
+                    qmin = 14                                    # keep real strips distinct from the marker
+            packed_min |= qmin &lt;&lt; (row * 4)
+            packed_max |= qmax &lt;&lt; (row * 4)
+        packed.append([packed_min, packed_max])
+        inside = a &gt; EDGE_ALPHA
+        silhouette.append(float(np.ceil(dist_from_center[inside].max() * SIZE + 1) / SIZE) if inside.any() else 0.0)
+
+data = {
+    "grid": N,
+    "radius": radius,
+    "center": [center.x, center.z, -center.y],   # three.js coordinates (y up)
+    "packed": packed,
+    "silhouette": [round(r, 4) for r in silhouette],
+}
+with open(os.path.join(OUT_DIR, "impostor_data.json"), "w") as fh:
+    json.dump(data, fh, separators=(",", ":"))
+print("done:", OUT_DIR)</pre></div>
+</details>
+
+<h2>第四部分：进阶说明</h2>
+
+<h3>为什么像素更少很重要</h3>
+<p>树叶使用透明度测试。卡片覆盖的每个像素都会运行片元着色器及纹理读取，即使随后被丢弃；discard 也会限制提前深度测试。森林中这些浪费的像素叠加为过度绘制。测试树64张图像的结果如下：</p>
+
+<div class="table">
+<table>
+<thead><tr><th>着色面积，占完整卡片比例</th><th class="num">平均值</th></tr></thead>
+<tbody>
+<tr><td>不透明像素（理论最小值）</td><td class="num">22.7 %</td></tr>
+<tr><td>8条条带，单帧，无余量</td><td class="num">33.8 %</td></tr>
+<tr><td>演示：最近帧（含余量）</td><td class="num">40至55 %</td></tr>
+<tr><td>演示：三帧混合</td><td class="num">42至72 %</td></tr>
+<tr><td>完整卡片</td><td class="num">100 %</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure>
+<img src="./original/fig_coverage_v2.svg" alt="Strip area against camera elevation">
+<figcaption>条带面积随相机仰角变化，数值对绕树各方向取平均。左侧按钮下方显示实时值。</figcaption>
+</figure>
+
+<p>这里没有帧时间数据：单个替身在浏览器中成本过低，难以测量。上面的数字表示剩余的片元工作比例。</p>
+
+<h3>边界精度</h3>
+<p>4位提供16个等级。若覆盖整个宽度，步长只能为1/16。由于相机对准捕获球心，每个轮廓跨越图像中线，左右边界只需分别覆盖左右半幅，同样8字节即可得到1/32步长。完全位于单侧的行，例如倾斜树干，会钳制到越过中线的最近等级：略宽，但不裁掉轮廓。</p>
+
+<h3>顶部附近的图像旋转</h3>
+<p>图像轴由 cross(up, dir) 确定。在半球顶部附近，这个轴在相邻帧间快速转动，导致三帧彼此以及相对卡片旋转。旋转后的图像行边界不再描述卡片上的水平带。</p>
+
+<figure>
+<img src="./original/fig_roll_v2.svg" alt="Rotated picture against card rows">
+<figcaption>左：图像与卡片对齐，图像行也是卡片行。右：旋转24°，条带跨越卡片多行。虚线圆在任意旋转下包住整个轮廓。</figcaption>
+</figure>
+
+<p>演示在卡片平面内测量旋转量 sinRoll，为每帧构建两个安全边界，然后取交集：</p>
+<ul>
+<li>当前行及邻行边界，左右各扩宽0.5 · sinRoll；旋转超过约14°时不再采用；</li>
+<li>在当前行高度处取轮廓圆的宽度（半径为 JSON 中的 silhouette[k]），对任意旋转均有效。</li>
+</ul>
+<p>两种边界都安全，因此交集也安全，宽度随相机移动平滑变化。地平线相邻帧的绕竖轴旋转不计入，因为步骤6的投影已经处理。早期演示误计入该旋转，导致地平线附近某些角度下条带突然扩展到整个圆宽。相关着色器代码如下：</p>
+
+<div class="code"><div class="code-head"><span class="code-lang">TypeScript · TSL</span><span class="code-file">ImpostorStrips (excerpt)</span></div><pre data-lang="ts">const rowBounds = (ij, rk) =&gt; {
+	const fid = int(ij.y).mul(8).add(int(ij.x));
+	const rkC = normalize(rk.sub(d3.mul(dot(rk, d3))).add(rightC.mul(0.0001)));   // picture x axis in the card plane
+	const sinRoll = sqrt(max(float(1).sub(dot(rkC, rightC).mul(dot(rkC, rightC))), 0));
+	const own = packedRow(fid.mul(4), rowF);
+	const near = unite(own, unite(packedRow(fid.mul(4), max(rowF.sub(1), 0)), packedRow(fid.mul(4), min(rowF.add(1), 7))));
+	const set = select(sinRoll.greaterThan(0.01), near, own);
+	const grow = sinRoll.mul(0.5);
+	const wide = select(set.x.greaterThan(set.y), set, vec2(set.x.sub(grow), set.y.add(grow)));
+	const rows = select(sinRoll.greaterThan(0.24), vec2(0, 1), wide);
+	const R = float(RADIUS.element(fid));
+	const half = sqrt(max(R.mul(R).sub(rowDist.mul(rowDist)), 0));               // circle width at this row
+	const circle = select(R.greaterThan(rowDist), vec2(float(0.5).sub(half), float(0.5).add(half)), vec2(1, 0));
+	return vec2(max(rows.x, circle.x), min(rows.y, circle.y));                     // overlap of both bounds
+};</pre></div>
+
+<p>更简洁的改进是烘焙时令图像坐标轴沿网格平滑变化，让行边界在任意角度都保持有效。</p>
+
+<h3>限制与后续方向</h3>
+<ul>
+<li>目前只存左右边界，顶部与底部行还可以记录纵向裁剪。</li>
+<li>步骤8只执行一次深度校正。叶片位于树干前等深度突变处，uv0 读取的深度可能属于错误表面，表现为树冠内拉伸的叶片斑块。类似视差遮挡映射的短距离射线搜索可以改善，但会增加纹理读取。</li>
+<li>替身仍写入平面卡片的深度。逐像素写入校正深度可以改善它与地面及其他物体的交接。</li>
+<li>硬表面物体（箱子、汽车）比树更容易暴露混合问题：无步骤8时直边与大平面出现重影；加入步骤8后，长物体上仍可看出单步校正的局限。</li>
+<li>条带根据步骤6和7的平面采样构建，极近距离观察时轮廓边缘可能略被裁掉。</li>
+<li>当前着色器按对象编写。用于森林时，应将逐对象数据移入实例属性，用一个实例化网格绘制所有树。</li>
+</ul>
+
+<h3>致谢</h3>
+<ul class="credits">
+<li>八面体替身：Ryan Brucks，《Octahedral Impostors》，2018。</li>
+<li>早期广告牌替身：Wolfire Games，《Imposters》，2010。</li>
+<li>游戏引擎中的深度视差：Max Roetzler 的 IMP（Unity），以及 luezpz 的 URP 移植 URPIMP。</li>
+<li>树模型：Quaternius，Stylized Nature MegaKit，CC0。</li>
+<li>TSL 参考：Three.js Shading Language。</li>
+</ul>
+</main></body></html>
